@@ -23,6 +23,18 @@ TASKS = [
 ]
 
 def task_records():
+    """Load folder-based task assets; retain the bundled protocol only as an empty-folder fallback."""
+    from .study_assets import discover_tasks
+    assets = discover_tasks()
+    if assets:
+        output = []
+        for idx, item in enumerate(assets, 1):
+            row = {k: deepcopy(v) for k, v in item.items() if not k.startswith("_")}
+            row["asset_sha256"] = item.get("_asset_sha256")
+            row["asset_filename"] = item.get("_asset_file")
+            row["task_order"] = idx
+            output.append(row)
+        return output
     out=[]
     for idx, t in enumerate(TASKS, 1):
         x=deepcopy(t)
@@ -65,5 +77,5 @@ P852_QOE = {
 CONSENT_SUMMARY = {
  "version":"1.0.0",
  "title":"LLM QoE Lab research participation",
- "summary":"You will complete 12 chatbot tasks. The study records your prompts and AI responses, pseudonymous participant code, task and model/network condition, response timing and streaming telemetry, network measurements, task scores and questionnaire ratings. Participation is voluntary. You may stop at any time without penalty. Do not enter names, contact details, passwords or other sensitive personal information into the chatbot. Data access, retention, withdrawal and contact details must be completed in the institution-approved consent document before recruitment."
+ "summary":"You will complete the chatbot tasks assigned to you. The study records your prompts and AI responses, pseudonymous participant code, task and model/network condition, response timing and streaming telemetry, network measurements, task scores and questionnaire ratings. Participation is voluntary. You may stop at any time without penalty. Do not enter names, contact details, passwords or other sensitive personal information into the chatbot. Data access, retention, withdrawal and contact details must be completed in the institution-approved consent document before recruitment."
 }

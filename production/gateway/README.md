@@ -1,3 +1,9 @@
+# Gateway modes
+
+For today's single-laptop build, use `WSL2_SINGLE_LAPTOP.md` and the root `docker-compose.yml`: the API and web containers share a multi-homed Linux network namespace with the qdisc controller. This local mode is an application-path emulator, not a physical routed two-NIC gateway. It applies NetEm to the frontend and inference egress interfaces.
+
+For the later two-machine lab, the remaining instructions in this document describe the dedicated Ubuntu gateway with two physical NICs and the external host agent. Do not run the external physical-gateway mode and local shared-namespace mode simultaneously.
+
 # External Ubuntu Linux NetEm gateway
 
 The production platform uses one network impairment implementation: an authenticated Linux host agent controlling `tc/netem` and IFB on a dedicated external Ubuntu gateway. The retired LLM HTTP proxy-container approach is not part of this repository.

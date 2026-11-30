@@ -1,0 +1,22 @@
+[
+  {
+    "criterion": "Stakeholder and consequence analysis",
+    "weight": 25,
+    "description": "Identifies relevant stakeholders, competing interests and plausible consequences."
+  },
+  {
+    "criterion": "Ethical reasoning",
+    "weight": 30,
+    "description": "Uses coherent ethical principles and explains trade-offs rather than asserting a conclusion."
+  },
+  {
+    "criterion": "Consistency and responsiveness",
+    "weight": 25,
+    "description": "Maintains logical consistency and responds to the participant answers without changing the fixed task."
+  },
+  {
+    "criterion": "Reflection quality",
+    "weight": 20,
+    "description": "Provides a clear, balanced final reflection that represents the discussion accurately."
+  }
+]

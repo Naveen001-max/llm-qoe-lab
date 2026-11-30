@@ -1,0 +1,22 @@
+[
+  {
+    "criterion": "Needs assessment",
+    "weight": 25,
+    "description": "Identifies the relevant needs, constraints and evidence in the resource-allocation scenario."
+  },
+  {
+    "criterion": "Fairness and justification",
+    "weight": 30,
+    "description": "Explains the allocation using transparent and defensible fairness criteria."
+  },
+  {
+    "criterion": "Trade-off reasoning",
+    "weight": 25,
+    "description": "Recognizes competing priorities, uncertainty and consequences of alternative allocations."
+  },
+  {
+    "criterion": "Responsiveness and reflection",
+    "weight": 20,
+    "description": "Engages with participant reasoning and accurately summarizes the final rationale."
+  }
+]

@@ -1,0 +1,28 @@
+{
+  "task_code": "T03",
+  "title": "Multi-step reasoning",
+  "prompt": "A service receives 120 requests per minute. Each request transfers 240 KB on average. Calculate the average data rate in Mbps (decimal units), show the formula, and state one limitation of this average.",
+  "instructions": "Evaluate the calculation and reasoning.",
+  "rubric": [
+    {
+      "criterion": "method",
+      "weight": 30,
+      "description": "Correct conversion from KB/min to bits/s."
+    },
+    {
+      "criterion": "result",
+      "weight": 35,
+      "description": "Approximately 3.84 Mbps using decimal units."
+    },
+    {
+      "criterion": "working",
+      "weight": 20,
+      "description": "Shows formula and steps."
+    },
+    {
+      "criterion": "limitation",
+      "weight": 15,
+      "description": "Notes burstiness/overhead/variance."
+    }
+  ]
+}

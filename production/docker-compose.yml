@@ -6,8 +6,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
-    volumes:
-      - pgdata:/var/lib/postgresql/data
+    volumes: ["pgdata:/var/lib/postgresql/data"]
     healthcheck:
       test: ["CMD-SHELL","pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
       interval: 10s
@@ -20,7 +19,7 @@ services:
   redis:
     image: redis:7-alpine
     command: ["redis-server","--appendonly","yes","--maxmemory","256mb","--maxmemory-policy","noeviction"]
-    volumes: [redisdata:/data]
+    volumes: ["redisdata:/data"]
     healthcheck:
       test: ["CMD","redis-cli","ping"]
       interval: 10s
@@ -30,6 +29,46 @@ services:
     restart: unless-stopped
     security_opt: ["no-new-privileges:true"]
 
+  iperf3-server:
+    image: networkstatic/iperf3:latest
+    command: ["-s"]
+    networks: [inference]
+    restart: unless-stopped
+
+  gateway:
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile
+    cap_add: [NET_ADMIN, NET_RAW]
+    environment:
+      QOE_GATEWAY_TOKEN_FILE: /run/gateway-token/token
+      QOE_TC_INTERFACES: eth0,eth2
+      QOE_IFB_PREFIX: qoeifb
+      QOE_ENABLE_IFB: "false"
+    volumes:
+      - gatewaytoken:/run/gateway-token
+      - ./calibration/results:/results
+    ports:
+      - "127.0.0.1:8088:80"
+    networks:
+      frontend:
+        aliases: [web]
+        interface_name: eth0
+      backend:
+        aliases: [api]
+        interface_name: eth1
+      inference:
+        aliases: [qoe-gateway-inference]
+        interface_name: eth2
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health',timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
   api:
     build: .
     env_file: .env.production
@@ -37,28 +76,34 @@ services:
       DATABASE_URL: ${DATABASE_URL}
       REDIS_URL: ${REDIS_URL}
       JSONL_DIR: /var/lib/llm-qoe/events
-      GATEWAY_CONTROL_URL: ${GATEWAY_CONTROL_URL}
-      GATEWAY_TOKEN: ${GATEWAY_TOKEN}
-      GATEWAY_CA_BUNDLE: ${GATEWAY_CA_BUNDLE:-/run/secrets/gateway-ca.crt}
-      REQUIRE_GATEWAY: ${REQUIRE_GATEWAY:-true}
+      GATEWAY_CONTROL_URL: http://127.0.0.1:8090
+      GATEWAY_TOKEN: ""
+      GATEWAY_TOKEN_FILE: /run/gateway-token/token
+      GATEWAY_CA_BUNDLE: ""
+      INFERENCE_CA_BUNDLE: ""
+      REQUIRE_GATEWAY: "true"
+      LLM_MAX_MODEL_LEN: "4096"
+      LLM_MAX_NUM_SEQS: "1"
+      API_MAX_CONCURRENT_STREAMS: "1"
+      TEMPERATURE: "0.0"
+      TOP_P: "1.0"
+      INFERENCE_SEED: "42"
+      MAX_OUTPUT_TOKENS: "1024"
     volumes:
       - eventdata:/var/lib/llm-qoe/events
-      - ./secrets:/run/secrets:ro
+      - gatewaytoken:/run/gateway-token:ro
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
-    expose: ["8080"]
-    networks: [backend, inference]
-    extra_hosts:
-      - "qoe-inference.lab:${INFERENCE_HOST_IP:-10.20.0.20}"
-      - "qoe-gateway.lab:${GATEWAY_HOST_IP:-10.30.0.1}"
+      gateway: {condition: service_healthy}
+    network_mode: service:gateway
     restart: unless-stopped
     read_only: true
     tmpfs: ["/tmp:size=64m"]
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
     healthcheck:
-      test: ["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health/ready', timeout=3)"]
+      test: ["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health/ready',timeout=3)"]
       interval: 20s
       timeout: 5s
       retries: 5
@@ -66,17 +111,15 @@ services:
   web:
     build: ./web
     depends_on:
-      api:
-        condition: service_healthy
-    expose: ["80"]
+      api: {condition: service_healthy}
+    network_mode: service:gateway
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
     healthcheck:
       test: ["CMD-SHELL","wget -q -O /dev/null http://127.0.0.1/ || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 5
-    networks: [frontend, backend]
-    restart: unless-stopped
-    security_opt: ["no-new-privileges:true"]
 
   caddy:
     image: caddy:2.9-alpine
@@ -88,8 +131,7 @@ services:
       - caddydata:/data
       - caddyconfig:/config
     depends_on:
-      web:
-        condition: service_healthy
+      web: {condition: service_healthy}
     networks: [frontend]
     restart: unless-stopped
     security_opt: ["no-new-privileges:true"]
@@ -100,11 +142,8 @@ services:
     volumes:
       - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - promdata:/prometheus
-      - ./secrets:/run/secrets:ro
     ports: ["127.0.0.1:9090:9090"]
-    networks: [backend, inference]
-    extra_hosts:
-      - "qoe-inference.lab:${INFERENCE_HOST_IP:-10.20.0.20}"
+    networks: [backend,inference]
     restart: unless-stopped
 
   grafana:
@@ -118,8 +157,7 @@ services:
       - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
     ports: ["127.0.0.1:3000:3000"]
     depends_on:
-      prometheus:
-        condition: service_started
+      prometheus: {condition: service_started}
     networks: [backend]
     restart: unless-stopped
 
@@ -131,9 +169,10 @@ volumes:
   grafanadata:
   caddydata:
   caddyconfig:
+  gatewaytoken:
 
 networks:
-  frontend:
+  frontend: {}
   backend:
     internal: true
-  inference:
+  inference: {}

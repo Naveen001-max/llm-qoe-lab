@@ -1,0 +1,28 @@
+{
+  "task_code": "T01",
+  "title": "Factual explanation",
+  "prompt": "Explain the difference between latency, jitter, packet loss and bandwidth to a non-technical reader. Give one practical example of each.",
+  "instructions": "Read the answer and decide whether it is accurate and understandable.",
+  "rubric": [
+    {
+      "criterion": "accuracy",
+      "weight": 30,
+      "description": "All four networking terms are correctly defined."
+    },
+    {
+      "criterion": "completeness",
+      "weight": 25,
+      "description": "Explains each term distinctly."
+    },
+    {
+      "criterion": "examples",
+      "weight": 25,
+      "description": "Examples are technically appropriate."
+    },
+    {
+      "criterion": "clarity",
+      "weight": 20,
+      "description": "Language is understandable."
+    }
+  ]
+}

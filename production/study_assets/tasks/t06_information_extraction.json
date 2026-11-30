@@ -1,0 +1,28 @@
+{
+  "task_code": "T06",
+  "title": "Information extraction",
+  "prompt": "Extract the following into JSON with keys name, date, amount, currency, status: 'Invoice from Northwind Labs dated 14 March 2026 for INR 18,450; payment status: pending.' Return valid JSON only.",
+  "instructions": "Check schema, values and JSON validity.",
+  "rubric": [
+    {
+      "criterion": "schema",
+      "weight": 25,
+      "description": "All requested keys present."
+    },
+    {
+      "criterion": "values",
+      "weight": 40,
+      "description": "Correctly extracts all fields."
+    },
+    {
+      "criterion": "types",
+      "weight": 15,
+      "description": "Amount numeric or consistently represented."
+    },
+    {
+      "criterion": "validity",
+      "weight": 20,
+      "description": "Valid JSON only."
+    }
+  ]
+}

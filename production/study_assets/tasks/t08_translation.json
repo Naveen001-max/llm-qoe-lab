@@ -1,0 +1,23 @@
+{
+  "task_code": "T08",
+  "title": "Translation",
+  "prompt": "Translate into clear Hindi (Devanagari): 'The system records the time required to receive the first visible response and the delay between consecutive streamed outputs.' Preserve the technical meaning.",
+  "instructions": "Assess semantic fidelity and readability.",
+  "rubric": [
+    {
+      "criterion": "meaning",
+      "weight": 50,
+      "description": "Preserves both timing concepts."
+    },
+    {
+      "criterion": "terminology",
+      "weight": 25,
+      "description": "Technical terms remain understandable."
+    },
+    {
+      "criterion": "fluency",
+      "weight": 25,
+      "description": "Natural Hindi."
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "task_code": "T07",
+  "title": "Planning",
+  "prompt": "Prepare a practical 6-step plan to migrate a small research web application from SQLite to PostgreSQL with minimal downtime. Include backup, schema migration, validation and rollback.",
+  "instructions": "Assess sequencing and operational safety.",
+  "rubric": [
+    {
+      "criterion": "sequence",
+      "weight": 25,
+      "description": "Steps are logically ordered."
+    },
+    {
+      "criterion": "backup",
+      "weight": 20,
+      "description": "Includes tested backup."
+    },
+    {
+      "criterion": "validation",
+      "weight": 25,
+      "description": "Includes data and application checks."
+    },
+    {
+      "criterion": "rollback",
+      "weight": 20,
+      "description": "Provides rollback path."
+    },
+    {
+      "criterion": "practicality",
+      "weight": 10,
+      "description": "Actions are implementable."
+    }
+  ]
+}

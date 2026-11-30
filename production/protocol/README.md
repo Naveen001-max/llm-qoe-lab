@@ -15,20 +15,24 @@ Estimate how network-level conditions and inference model scale influence the te
 
 ## Twelve task set
 
-1. Factual explanation — networking concepts.
-2. Structured summarisation — five-bullet summary.
-3. Multi-step reasoning — data-rate calculation.
-4. Instruction following — constrained comparison table.
-5. Code comprehension — identify and fix an edge case.
-6. Information extraction — schema-constrained JSON.
-7. Planning — safe SQLite-to-PostgreSQL migration.
-8. Translation — technical English-to-Hindi translation.
-9. Classification — QoS, inference performance and QoE.
-10. Numerical interpretation — mean, median and range.
-11. Constraint consistency — workshop planning with multiple constraints.
-12. Critical evaluation — QoS/QoE claim and testable hypothesis.
+1. Twin paradox — supplied staged discussion task.
+2. Moral reasoning — supplied staged discussion task.
+3. Resource allocation — supplied staged discussion task.
+4. Creative task — supplied staged discussion task.
+5. Factual explanation — networking concepts.
+6. Structured summarisation — five-bullet summary.
+7. Multi-step reasoning — data-rate calculation.
+8. Instruction following — constrained comparison table.
+9. Code comprehension — identify and fix an edge case.
+10. Information extraction — schema-constrained JSON.
+11. Planning — safe SQLite-to-PostgreSQL migration.
+12. Translation — technical English-to-Hindi translation.
 
-Task prompts and criterion-level rubrics are versioned in `app/protocol.py`. These are proposed task materials, not a validated psychometric test. Supervisor review and a pilot are required before use.
+The four remaining legacy protocol examples (classification, numerical interpretation, constraint consistency and critical evaluation) are not part of this active 12-task asset manifest. Add them as task files and update the protocol count/design before using them in a later study version.
+
+The active task prompts are discovered from `study_assets/tasks/`; task-specific rubrics are discovered from `study_assets/rubrics/` or embedded in the task asset. The loader records SHA-256 provenance and parses Python files as literal constants without importing or executing them. `app/protocol.py` supplies shared network-profile and questionnaire definitions, not the active task prompt inventory. These are proposed task materials, not a validated psychometric test. Supervisor review and a pilot are required before use.
+
+The active 12-task asset set comprises four supplied staged tasks (twin paradox, moral reasoning, resource allocation and creative task) plus eight rubric-backed tasks (factual explanation, structured summarisation, multi-step reasoning, instruction following, code comprehension, information extraction, planning and translation). The two required behavioural profiles are high extraversion and low extraversion.
 
 ## Rubric scoring
 
@@ -59,7 +63,7 @@ The application includes six local supplemental ratings for overall interaction 
 
 ## Consent and ethics checklist
 
-This is a template only; it is not a substitute for the institution's approved consent form. The application enforces a formal ethics approval reference before randomisation and requires each participant to accept the current consent version before assignments can be created or executed. The admin approval flag is an auditable operator attestation; it does not itself constitute or verify institutional approval.
+This is a template only; it is not a substitute for the institution's approved consent form. The application requires each participant to accept the current consent version before assignments can be created or executed. It does not enforce the previously removed admin ethics-approval gate. Institutional ethics approval and site permission are still required before human recruitment and main-study data collection.
 
 - Study purpose, procedures and expected duration.
 - Voluntary participation and right to withdraw without penalty. The interface disables further access after withdrawal; any data deletion or retention must follow the approved consent and institutional policy.

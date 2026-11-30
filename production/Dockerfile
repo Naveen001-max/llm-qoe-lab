@@ -5,6 +5,7 @@ RUN groupadd --system app && useradd --system --gid app --home-dir /srv/app app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
+COPY study_assets ./study_assets
 COPY alembic.ini .
 COPY migrations ./migrations
 RUN mkdir -p /var/lib/llm-qoe/events && chown -R app:app /srv/app /var/lib/llm-qoe

@@ -1,0 +1,28 @@
+{
+  "task_code": "T04",
+  "title": "Instruction following",
+  "prompt": "Create a 4-row table comparing REST, WebSocket, Server-Sent Events and gRPC. Columns must be: technology, communication pattern, common use, one limitation. Do not add text outside the table.",
+  "instructions": "Check exact format and coverage.",
+  "rubric": [
+    {
+      "criterion": "format",
+      "weight": 30,
+      "description": "Exactly four rows and four requested columns."
+    },
+    {
+      "criterion": "accuracy",
+      "weight": 40,
+      "description": "Descriptions are technically sound."
+    },
+    {
+      "criterion": "completeness",
+      "weight": 20,
+      "description": "All four technologies included."
+    },
+    {
+      "criterion": "constraint",
+      "weight": 10,
+      "description": "No prose outside table."
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "task_code": "T05",
+  "title": "Code comprehension",
+  "prompt": "Review this Python function and identify its bug, explain why it occurs, and provide a corrected version: def average(values): return sum(values) / len(values)",
+  "instructions": "Assess correctness, edge cases and explanation.",
+  "rubric": [
+    {
+      "criterion": "bug",
+      "weight": 30,
+      "description": "Identifies empty-list division by zero."
+    },
+    {
+      "criterion": "fix",
+      "weight": 35,
+      "description": "Handles empty input explicitly."
+    },
+    {
+      "criterion": "reasoning",
+      "weight": 20,
+      "description": "Explains failure condition."
+    },
+    {
+      "criterion": "code_quality",
+      "weight": 15,
+      "description": "Valid readable code."
+    }
+  ]
+}

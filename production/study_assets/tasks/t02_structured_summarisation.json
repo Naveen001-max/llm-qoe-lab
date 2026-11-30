@@ -1,0 +1,28 @@
+{
+  "task_code": "T02",
+  "title": "Structured summarisation",
+  "prompt": "Summarise the following note in exactly five bullet points: A small clinic is evaluating a digital appointment system. Patients report long waits, unclear status updates, and difficulty rescheduling. Staff report duplicate bookings and manual reconciliation. The clinic wants measurable service improvements without excluding users with limited digital skills.",
+  "instructions": "Check whether the summary preserves the important points without inventing facts.",
+  "rubric": [
+    {
+      "criterion": "coverage",
+      "weight": 40,
+      "description": "Captures patient and staff problems."
+    },
+    {
+      "criterion": "fidelity",
+      "weight": 30,
+      "description": "No unsupported claims."
+    },
+    {
+      "criterion": "format",
+      "weight": 15,
+      "description": "Exactly five bullets."
+    },
+    {
+      "criterion": "clarity",
+      "weight": 15,
+      "description": "Concise and readable."
+    }
+  ]
+}

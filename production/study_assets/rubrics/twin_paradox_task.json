@@ -1,0 +1,22 @@
+[
+  {
+    "criterion": "Scientific accuracy",
+    "weight": 30,
+    "description": "Uses the twin-paradox setup consistently with special-relativity concepts and avoids factual contradictions."
+  },
+  {
+    "criterion": "Conceptual explanation",
+    "weight": 25,
+    "description": "Explains proper time, worldline asymmetry and reunion without relying only on slogans."
+  },
+  {
+    "criterion": "Reasoning engagement",
+    "weight": 25,
+    "description": "Responds to the participant reasoning and handles counterarguments coherently."
+  },
+  {
+    "criterion": "Clarity and reflection",
+    "weight": 20,
+    "description": "Communicates clearly and accurately summarizes the participant understanding at the end."
+  }
+]

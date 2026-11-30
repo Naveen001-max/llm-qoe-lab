@@ -51,6 +51,8 @@ class Task(Base):
     model_arm: Mapped[str] = mapped_column(String(16), default="llm")
     task_order: Mapped[int] = mapped_column(Integer)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    asset_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    asset_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
     __table_args__ = (UniqueConstraint("experiment_id","task_code"),)
 
 class Assignment(Base):
@@ -169,6 +171,23 @@ class ExperimentConsent(Base):
 class MoralDilemmaSession(Base):
     __tablename__ = "moral_dilemma_sessions"
     id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: uid("mds"))
+    experiment_id: Mapped[str] = mapped_column(ForeignKey("experiments.id", ondelete="CASCADE"), index=True)
+    assignment_id: Mapped[str] = mapped_column(ForeignKey("assignments.id", ondelete="CASCADE"), unique=True)
+    trace_id: Mapped[str] = mapped_column(ForeignKey("traces.id", ondelete="CASCADE"), unique=True)
+    participant_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    task_version: Mapped[str] = mapped_column(String(40))
+    task_source_sha256: Mapped[str] = mapped_column(String(64))
+    active_stage: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(24), default="active", index=True)
+    transcript: Mapped[list] = mapped_column(JSON, default=list)
+    final_reflection_requested: Mapped[bool] = mapped_column(Boolean, default=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class StudyTaskSession(Base):
+    __tablename__ = "study_task_sessions"
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: uid("sts"))
     experiment_id: Mapped[str] = mapped_column(ForeignKey("experiments.id", ondelete="CASCADE"), index=True)
     assignment_id: Mapped[str] = mapped_column(ForeignKey("assignments.id", ondelete="CASCADE"), unique=True)
     trace_id: Mapped[str] = mapped_column(ForeignKey("traces.id", ondelete="CASCADE"), unique=True)

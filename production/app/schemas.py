@@ -25,7 +25,7 @@ class TaskSeedIn(BaseModel):
 
 class RandomizeIn(BaseModel):
     participant_ids: list[str] = Field(min_length=1, max_length=1000)
-    model_arms: list[str] = ["llm", "slm"]
+    model_arms: list[str] = ["llm"]
     network_profiles: list[dict[str, Any]] = [
         {"name":"baseline","latency_ms":0,"jitter_ms":0,"loss_pct":0,"bandwidth_mbps":0},
         {"name":"moderate","latency_ms":100,"jitter_ms":20,"loss_pct":1,"bandwidth_mbps":50},
@@ -40,7 +40,7 @@ class PrepareIn(BaseModel):
 class ChatIn(BaseModel):
     assignment_id: str
     trace_id: str
-    prompt: str = Field(min_length=1, max_length=20000)
+    prompt: str = Field(min_length=0, max_length=20000)
     client_metadata: dict[str, Any] = Field(default_factory=dict)
 
 class EventIn(BaseModel):
@@ -62,7 +62,7 @@ class RubricScoreIn(BaseModel):
 
 
 class ModelFreezeIn(BaseModel):
-    models: list[dict[str, Any]] = Field(min_length=2, max_length=2)
+    models: list[dict[str, Any]] = Field(min_length=1, max_length=1)
 
 
 class EthicsApprovalIn(BaseModel):

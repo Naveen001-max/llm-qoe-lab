@@ -1,0 +1,22 @@
+[
+  {
+    "criterion": "Task adherence",
+    "weight": 25,
+    "description": "Follows the supplied creative constraints and fixed-stage sequence."
+  },
+  {
+    "criterion": "Originality",
+    "weight": 25,
+    "description": "Develops a distinctive, internally coherent idea rather than a generic response."
+  },
+  {
+    "criterion": "Reasoning and development",
+    "weight": 25,
+    "description": "Builds on participant contributions and develops the concept across stages."
+  },
+  {
+    "criterion": "Clarity and reflection",
+    "weight": 25,
+    "description": "Explains the final concept clearly and captures the participant perspective accurately."
+  }
+]
