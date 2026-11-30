@@ -71,7 +71,7 @@ class Settings(BaseSettings):
     gateway_token_file: str = "/run/gateway-token/token"
     gateway_ca_bundle: str = ""
     require_gateway: bool = False
-    iperf3_server_host: str = "host.docker.internal"
+    iperf3_server_host: str = "iperf3-server"
     iperf3_server_port: int = 5201
     iperf3_udp_bitrate: str = "1M"
     default_model: str = "llm"

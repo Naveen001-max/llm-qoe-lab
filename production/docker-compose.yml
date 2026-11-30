@@ -44,7 +44,7 @@ services:
       QOE_GATEWAY_TOKEN_FILE: /run/gateway-token/token
       QOE_TC_INTERFACES: eth0,eth2
       QOE_IFB_PREFIX: qoeifb
-      QOE_ENABLE_IFB: "false"
+      QOE_ENABLE_IFB: "true"
     volumes:
       - gatewaytoken:/run/gateway-token
       - ./calibration/results:/results
@@ -81,6 +81,9 @@ services:
       GATEWAY_TOKEN_FILE: /run/gateway-token/token
       GATEWAY_CA_BUNDLE: ""
       INFERENCE_CA_BUNDLE: ""
+      IPERF3_SERVER_HOST: ${IPERF3_SERVER_HOST:-iperf3-server}
+      IPERF3_SERVER_PORT: ${IPERF3_SERVER_PORT:-5201}
+      IPERF3_UDP_BITRATE: ${IPERF3_UDP_BITRATE:-1M}
       REQUIRE_GATEWAY: "true"
       LLM_MAX_MODEL_LEN: "4096"
       LLM_MAX_NUM_SEQS: "1"

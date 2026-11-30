@@ -1,7 +1,7 @@
 """Authenticated tc/netem controller for the shared app network namespace.
 
-The local single-laptop profile shapes egress on frontend and inference interfaces.
-IFB ingress shaping is optional and disabled in the local profile.
+The local single-laptop profile shapes both egress and ingress on frontend and inference interfaces.
+IFB ingress shaping is required before a profile is reported as full-duplex experiment-ready.
 """
 import os, hmac, subprocess, re
 from pathlib import Path
@@ -14,7 +14,7 @@ TOKEN_FILE=os.environ.get("QOE_GATEWAY_TOKEN_FILE", "/run/gateway-token/token")
 INTERFACES=[x.strip() for x in os.environ.get("QOE_TC_INTERFACES", os.environ.get("WAN_IF", "eth2")).split(",") if x.strip()]
 IFB_PREFIX=os.environ.get("QOE_IFB_PREFIX", "qoeifb")
 ENABLE_IFB=os.environ.get("QOE_ENABLE_IFB", "true").lower() in {"1","true","yes","on"}
-app=FastAPI(title="LLM QoE NetEm Controller",docs_url=None,redoc_url=None)
+IFB_INIT_ERROR=None
 
 class Profile(BaseModel):
     latency_ms: int=Field(ge=0,le=2000)
@@ -53,14 +53,21 @@ def parse_qdisc_counters(device):
 
 def ifb_name(index): return f"{IFB_PREFIX}{index}"
 def ensure_ifb(dev,index):
+    global IFB_INIT_ERROR
     ifb=ifb_name(index)
-    created=run(["ip","link","add",ifb,"type","ifb"],allow_fail=True)
-    run(["ip","link","set",ifb,"up"],allow_fail=True)
-    if not run(["ip","link","show",ifb],allow_fail=True): return None
-    run(["tc","qdisc","replace","dev",dev,"handle","ffff:","ingress"],allow_fail=True)
-    run(["tc","filter","replace","dev",dev,"parent","ffff:","protocol","all","u32",
-         "match","u32","0","0","action","mirred","egress","redirect","dev",ifb],allow_fail=True)
-    return ifb
+    try:
+        if not run(["ip","link","show",ifb],allow_fail=True):
+            run(["ip","link","add",ifb,"type","ifb"])
+        run(["ip","link","set",ifb,"up"])
+        if not run(["ip","link","show",ifb],allow_fail=True):
+            raise RuntimeError("IFB_INGRESS_INTERFACE_UNAVAILABLE")
+        run(["tc","qdisc","replace","dev",dev,"handle","ffff:","ingress"])
+        run(["tc","filter","replace","dev",dev,"parent","ffff:","protocol","all","u32",
+             "match","u32","0","0","action","mirred","egress","redirect","dev",ifb])
+        return ifb
+    except Exception as exc:
+        IFB_INIT_ERROR=type(exc).__name__
+        raise
 
 def apply_one(dev,cfg):
     run(["tc","qdisc","del","dev",dev,"root"],allow_fail=True)
@@ -75,7 +82,7 @@ def apply_one(dev,cfg):
         run(["tc","qdisc","replace","dev",dev,"root","netem",*args])
 
 def snapshot():
-    egress=[]; ingress=[]; ifbs=[]; supported=True
+    egress=[]; ingress=[]; ifbs=[]; supported=bool(ENABLE_IFB and INTERFACES and not IFB_INIT_ERROR)
     for idx,dev in enumerate(INTERFACES):
         egress.extend(parse_qdisc_counters(dev))
         if not ENABLE_IFB:
@@ -96,29 +103,61 @@ def auth(header):
         raise HTTPException(401,"Invalid gateway controller credential")
 
 def apply_profile(cfg):
+    global IFB_INIT_ERROR
     if not INTERFACES: raise RuntimeError("QOE_TC_INTERFACES is empty")
     ifbs=[]
     for idx,dev in enumerate(INTERFACES):
         run(["ip","link","show",dev])
         ifb=ensure_ifb(dev,idx) if ENABLE_IFB else None
+        if ENABLE_IFB and not ifb:
+            raise RuntimeError("IFB_INGRESS_INTERFACE_UNAVAILABLE")
         if ifb: ifbs.append(ifb)
         apply_one(dev,cfg)
         if ifb: apply_one(ifb,cfg)
+    if ENABLE_IFB and len(ifbs)!=len(INTERFACES):
+        raise RuntimeError("IFB_INGRESS_NOT_CONFIGURED_FOR_ALL_TARGET_INTERFACES")
+    IFB_INIT_ERROR=None
+    counters=snapshot()
+    if ENABLE_IFB and not counters.get("ingress_supported"):
+        IFB_INIT_ERROR="IFB_INGRESS_NOT_ACTIVE"
+        raise RuntimeError("IFB_INGRESS_NOT_ACTIVE")
     return {"applied":True,"profile":cfg.model_dump(),"target_interfaces":INTERFACES,
-        "ingress_supported":ENABLE_IFB and len(ifbs)==len(INTERFACES),"qdisc_counters":snapshot()}
+        "ingress_supported":ENABLE_IFB and len(ifbs)==len(INTERFACES),"qdisc_counters":counters}
 
 def reset_to_baseline():
     baseline=Profile(latency_ms=0,jitter_ms=0,loss_pct=0,bandwidth_mbps=0)
     return apply_profile(baseline)
 
+@asynccontextmanager
+async def lifespan(app):
+    global IFB_INIT_ERROR
+    if ENABLE_IFB:
+        try:
+            for idx,dev in enumerate(INTERFACES):
+                ensure_ifb(dev,idx)
+            IFB_INIT_ERROR=None
+        except Exception as exc:
+            IFB_INIT_ERROR=type(exc).__name__
+    yield
+
+
+app=FastAPI(title="LLM QoE NetEm Controller",docs_url=None,redoc_url=None,lifespan=lifespan)
+
+
 @app.get("/health")
 def health():
-    return {"status":"ok","target_interfaces":INTERFACES}
+    counters=snapshot()
+    ready=not ENABLE_IFB or (bool(counters.get("ingress_supported")) and IFB_INIT_ERROR is None)
+    return {"status":"ok" if ready else "degraded","target_interfaces":INTERFACES,
+        "ingress_supported":counters.get("ingress_supported",False),
+        "ingress_init_error":IFB_INIT_ERROR}
 
 @app.get("/status")
 def status(authorization: str|None=Header(default=None)):
     auth(authorization)
-    return {"qdisc_counters":snapshot(),"target_interfaces":INTERFACES,
+    counters=snapshot()
+    return {"qdisc_counters":counters,"target_interfaces":INTERFACES,
+        "ingress_init_error":IFB_INIT_ERROR,
         "interface_qdiscs":{dev:run(["tc","-s","qdisc","show","dev",dev]) for dev in INTERFACES}}
 
 @app.post("/profile")

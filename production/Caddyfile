@@ -2,12 +2,16 @@
     @outside not remote_ip 10.30.0.1
     respond @outside "Access is restricted to clients routed through the experiment gateway." 403
 
-    encode zstd gzip
     header {
         Strict-Transport-Security "max-age=31536000; includeSubDomains"
         X-Content-Type-Options "nosniff"
         Referrer-Policy "same-origin"
         X-Frame-Options "DENY"
     }
-    reverse_proxy web:80
+    # Keep the SSE path uncompressed end-to-end. Caddy's low-latency mode
+    # flushes each upstream write instead of waiting for a response buffer.
+    reverse_proxy web:80 {
+        flush_interval -1
+        header_up Accept-Encoding identity
+    }
 }

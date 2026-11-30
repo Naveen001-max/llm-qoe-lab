@@ -27,10 +27,10 @@ class RandomizeIn(BaseModel):
     participant_ids: list[str] = Field(min_length=1, max_length=1000)
     model_arms: list[str] = ["llm"]
     network_profiles: list[dict[str, Any]] = [
-        {"name":"baseline","latency_ms":0,"jitter_ms":0,"loss_pct":0,"bandwidth_mbps":0},
-        {"name":"moderate","latency_ms":100,"jitter_ms":20,"loss_pct":1,"bandwidth_mbps":50},
-        {"name":"high_delay","latency_ms":250,"jitter_ms":30,"loss_pct":1,"bandwidth_mbps":25},
-        {"name":"constrained","latency_ms":100,"jitter_ms":50,"loss_pct":3,"bandwidth_mbps":5}
+        {"name":"baseline","latency_ms":0,"jitter_ms":0,"loss_pct":0,"bandwidth_mbps":0,"word_delay_ms":0},
+        {"name":"moderate","latency_ms":100,"jitter_ms":20,"loss_pct":1,"bandwidth_mbps":50,"word_delay_ms":0},
+        {"name":"high_delay","latency_ms":250,"jitter_ms":30,"loss_pct":1,"bandwidth_mbps":25,"word_delay_ms":0},
+        {"name":"constrained","latency_ms":100,"jitter_ms":50,"loss_pct":3,"bandwidth_mbps":5,"word_delay_ms":0}
     ]
 
 class PrepareIn(BaseModel):
