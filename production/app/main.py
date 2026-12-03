@@ -2442,6 +2442,11 @@ async def export_participant_research_workbook(
     def iso(value):
         return value.isoformat() if value else None
 
+    def model_record(obj):
+        if obj is None:
+            return None
+        return {column.name: getattr(obj, column.name) for column in obj.__table__.columns}
+
     events_by_trace = {}
     events_by_request = {}
     for event in events:
@@ -2461,6 +2466,10 @@ async def export_participant_research_workbook(
         ("export_type", "One participant; all retained experiments and linked study records"),
         ("participant_code", participant.participant_code),
         ("participant_database_id", participant.id),
+        ("participant_active", participant.active),
+        ("participant_consent_version", participant.consent_version),
+        ("participant_consent_at", iso(participant.consent_at)),
+        ("participant_consent_withdrawn_at", iso(participant.consent_withdrawn_at)),
         ("generated_at_utc", utcnow().isoformat()),
         ("trace_count", len(traces)),
         ("request_count", len(requests)),
@@ -2480,6 +2489,21 @@ async def export_participant_research_workbook(
     for trace in traces:
         exp = await db.get(Experiment, trace.experiment_id)
         experiments.setdefault(trace.experiment_id, {"experiment": exp, "traces": []})["traces"].append(trace)
+
+    experiment_meta = wb.create_sheet("Experiment Metadata")
+    experiment_meta.append([
+        "experiment_id", "experiment_name", "description", "status", "protocol_version",
+        "seed", "created_at_utc", "instruction_filename", "instruction_sha256",
+        "instructions_prompt", "experiment_record_json"
+    ])
+    for experiment_id, group in sorted(experiments.items()):
+        exp = group["experiment"]
+        if exp:
+            experiment_meta.append([
+                exp.id, exp.name, exp.description, exp.status, exp.protocol_version,
+                exp.seed, iso(exp.created_at), exp.instruction_filename,
+                exp.instruction_sha256, exp.instructions_prompt, dump(model_record(exp))
+            ])
 
     request_fields = [
         "experiment_id", "experiment_name", "participant_code", "trace_id", "assignment_id",
@@ -2508,6 +2532,9 @@ async def export_participant_research_workbook(
         "WAN_qdisc_deltas_json", "IFB_qdisc_deltas_json", "qdisc_measurement_window",
         "response_QoE_score_1_to_5", "QoE_required", "QoE_submitted_at",
         "request_event_count", "request_event_types",
+        "trace_record_json", "assignment_record_json", "task_record_json",
+        "study_task_session_record_json", "model_snapshot_record_json",
+        "request_record_json", "experiment_record_json",
     ]
 
     experiment_index = {}
@@ -2608,45 +2635,51 @@ async def export_participant_research_workbook(
                     req.qoe_score if req else None, req.qoe_required if req else None,
                     iso(req.qoe_submitted_at) if req else None, len(req_events),
                     ";".join(event.event_type for event in req_events),
+                    dump(model_record(trace)), dump(model_record(assignment)),
+                    dump(model_record(task)), dump(model_record(study_session)),
+                    dump(model_record(snapshot)), dump(model_record(req)),
+                    dump(model_record(exp)),
                 ])
 
         event_sheet = wb.create_sheet(f"{prefix}_Events")
         event_sheet.append([
             "experiment_id", "experiment_name", "participant_code", "trace_id",
             "request_id", "event_id", "event_type", "occurred_at_utc",
-            "client_monotonic_ms", "payload_json"
+            "client_monotonic_ms", "payload_json", "event_record_json"
         ])
         for trace in traces_for_exp:
             for event in events_by_trace.get(trace.id, []):
                 event_sheet.append([
                     trace.experiment_id, exp.name if exp else None, participant.participant_code,
                     trace.id, event.request_id, event.id, event.event_type, iso(event.occurred_at),
-                    event.client_monotonic_ms, dump(event.payload or {})
+                    event.client_monotonic_ms, dump(event.payload or {}), dump(model_record(event))
                 ])
 
         survey_sheet = wb.create_sheet(f"{prefix}_Surveys")
         survey_sheet.append([
             "experiment_id", "participant_code", "trace_id", "questionnaire_id",
-            "instrument", "answers_json", "score", "submitted_at_utc"
+            "instrument", "answers_json", "score", "submitted_at_utc", "questionnaire_record_json"
         ])
         for q in questionnaires:
             if q.trace_id in {t.id for t in traces_for_exp}:
                 survey_sheet.append([
                     experiment_id, participant.participant_code, q.trace_id, q.id,
-                    q.instrument, dump(q.answers or {}), q.score, iso(q.submitted_at)
+                    q.instrument, dump(q.answers or {}), q.score, iso(q.submitted_at),
+                    dump(model_record(q))
                 ])
 
         rubric_sheet = wb.create_sheet(f"{prefix}_Rubric")
         rubric_sheet.append([
             "experiment_id", "participant_code", "trace_id", "rubric_score_id",
-            "criterion_scores_json", "total_score", "scorer_id", "created_at_utc"
+            "criterion_scores_json", "total_score", "scorer_id", "created_at_utc",
+            "rubric_record_json"
         ])
         for score in rubric_scores:
             if score.trace_id in {t.id for t in traces_for_exp}:
                 rubric_sheet.append([
                     experiment_id, participant.participant_code, score.trace_id, score.id,
                     dump(score.criterion_scores or {}), score.total_score, score.scorer_id,
-                    iso(getattr(score, "created_at", None))
+                    iso(getattr(score, "created_at", None)), dump(model_record(score))
                 ])
 
     # Global iPerf3 probes are not participant-owned measurements. Include them
