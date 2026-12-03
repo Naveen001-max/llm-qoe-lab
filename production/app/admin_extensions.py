@@ -200,7 +200,7 @@ async def analytics_details(db: AsyncSession = Depends(get_db), admin: User = De
         qdisc_events = [event.payload or {} for event in request_events
                         if event.event_type == "network_qdisc_measurement"]
         network_profile_changes = [event.payload or {} for event in request_events
-                                    if event.event_type == "network_profile_changed_during_stream"]
+                                    if event.event_type in {"network_profile_changed_during_stream", "network_profile_changed_during_task"}]
         failed = req.status in {"failed", "error", "cancelled"}
         errors += int(failed)
         in_flight += int(req.status in {"queued", "running"})
