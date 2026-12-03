@@ -2393,6 +2393,330 @@ async def export_study_workbook(
         headers={"Content-Disposition": f'attachment; filename="llm-qoe-research{suffix}.xlsx"'})
 
 
+
+
+@app.get("/api/admin/export/participant/{participant_code}.xlsx")
+async def export_participant_research_workbook(
+    participant_code: str,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(admin_user),
+):
+    """Export one complete, participant-scoped research workbook.
+
+    Request sheets are one-row-per-request; event sheets preserve the original
+    event-level observations. This keeps the workbook analysable without
+    flattening one-to-many event records into misleading duplicate request rows.
+    """
+    from io import BytesIO
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    from openpyxl.utils import get_column_letter
+    from fastapi.responses import Response
+
+    participant = await db.scalar(
+        select(User).where(User.participant_code == participant_code, User.role == "participant")
+    )
+    if not participant:
+        raise HTTPException(404, "Participant code not found")
+
+    traces = (await db.scalars(
+        select(Trace).where(Trace.participant_id == participant.id).order_by(Trace.started_at)
+    )).all()
+    trace_ids = {trace.id for trace in traces}
+    requests = (await db.scalars(
+        select(ChatRequest).where(ChatRequest.trace_id.in_(trace_ids)).order_by(ChatRequest.started_at)
+    )).all() if trace_ids else []
+    events = (await db.scalars(
+        select(Event).where(Event.trace_id.in_(trace_ids)).order_by(Event.occurred_at)
+    )).all() if trace_ids else []
+    questionnaires = (await db.scalars(
+        select(Questionnaire).where(Questionnaire.trace_id.in_(trace_ids)).order_by(Questionnaire.submitted_at)
+    )).all() if trace_ids else []
+    rubric_scores = (await db.scalars(
+        select(RubricScore).where(RubricScore.trace_id.in_(trace_ids))
+    )).all() if trace_ids else []
+
+    def dump(value):
+        return json.dumps(value, ensure_ascii=False, default=str, separators=(",", ":"))
+
+    def iso(value):
+        return value.isoformat() if value else None
+
+    events_by_trace = {}
+    events_by_request = {}
+    for event in events:
+        events_by_trace.setdefault(event.trace_id, []).append(event)
+        if event.request_id:
+            events_by_request.setdefault(event.request_id, []).append(event)
+
+    requests_by_trace = {}
+    for req in requests:
+        requests_by_trace.setdefault(req.trace_id, []).append(req)
+
+    wb = Workbook()
+    meta = wb.active
+    meta.title = "Workbook Metadata"
+    meta.append(["field", "value"])
+    meta_rows = [
+        ("export_type", "One participant; all retained experiments and linked study records"),
+        ("participant_code", participant.participant_code),
+        ("participant_database_id", participant.id),
+        ("generated_at_utc", utcnow().isoformat()),
+        ("trace_count", len(traces)),
+        ("request_count", len(requests)),
+        ("event_count", len(events)),
+        ("questionnaire_count", len(questionnaires)),
+        ("rubric_score_count", len(rubric_scores)),
+        ("scope_rule", "Only traces belonging to the selected participant are included."),
+        ("data_granularity", "One row per request in each experiment Requests sheet; one row per event in each Events sheet."),
+        ("missing_value_rule", "Blank means not captured, not applicable, or unavailable. It is never converted to zero."),
+        ("network_probe_note", "Global iPerf3 probes are included only as temporal context and are not attributed to this participant's request or device."),
+        ("privacy_note", "Contains participant prompts and AI responses. Restrict access and follow consent and institutional retention rules."),
+    ]
+    for row in meta_rows:
+        meta.append(list(row))
+
+    experiments = {}
+    for trace in traces:
+        exp = await db.get(Experiment, trace.experiment_id)
+        experiments.setdefault(trace.experiment_id, {"experiment": exp, "traces": []})["traces"].append(trace)
+
+    request_fields = [
+        "experiment_id", "experiment_name", "participant_code", "trace_id", "assignment_id",
+        "task_id", "task_code", "task_title", "model_arm", "trace_started_at",
+        "assignment_sequence_no", "assignment_condition_json", "task_prompt", "task_instructions",
+        "task_rubric_json", "task_asset_filename", "task_asset_sha256",
+        "study_task_session_id", "study_task_version", "study_task_source_sha256",
+        "study_task_status", "study_task_active_stage", "study_task_started_at",
+        "study_task_completed_at", "study_task_transcript_json",
+        "model_snapshot_arm", "model_snapshot_provider", "model_snapshot_model_id",
+        "model_snapshot_repository", "model_snapshot_revision", "model_snapshot_engine_version",
+        "model_snapshot_config_json", "model_snapshot_config_sha256", "model_snapshot_frozen_at",
+        "request_id", "request_status", "participant_prompt", "participant_prompt_chars",
+        "AI_response", "AI_response_chars", "actual_provider", "actual_model",
+        "request_started_at", "request_completed_at", "provider_TTFT_ms", "legacy_TTFT_ms",
+        "total_time_to_first_output_ms", "queue_time_ms", "client_TTFT_ms",
+        "client_network_stream_duration_ms", "participant_visible_completion_ms",
+        "word_pacing_duration_ms", "client_mean_inter_event_gap_ms", "client_stream_event_count",
+        "server_E2E_ms", "provider_attempt_duration_ms", "visible_stream_duration_ms",
+        "ITL_mean_ms", "TPOT_ms", "input_tokens", "output_tokens",
+        "provider_completion_tokens_per_second", "chunk_count", "chunks_per_second",
+        "response_bytes", "finish_reason", "error_code",
+        "configured_network_profile_json", "network_profile_changes_json",
+        "network_preparation_json", "LLM_configuration_json", "provider_parameters_applied_json",
+        "provider_attempts_json", "provider_failures_json", "fallback_used",
+        "WAN_qdisc_deltas_json", "IFB_qdisc_deltas_json", "qdisc_measurement_window",
+        "response_QoE_score_1_to_5", "QoE_required", "QoE_submitted_at",
+        "request_event_count", "request_event_types",
+    ]
+
+    experiment_index = {}
+    for number, (experiment_id, group) in enumerate(sorted(experiments.items()), 1):
+        exp = group["experiment"]
+        traces_for_exp = group["traces"]
+        prefix = f"E{number:02d}"
+        experiment_index[experiment_id] = prefix
+        req_sheet = wb.create_sheet(f"{prefix}_Requests")
+        req_sheet.append(request_fields)
+
+        for trace in traces_for_exp:
+            task = await db.get(Task, trace.task_id)
+            assignment = await db.get(Assignment, trace.assignment_id)
+            study_session = await db.scalar(
+                select(StudyTaskSession).where(StudyTaskSession.trace_id == trace.id)
+            )
+            snapshot = await db.scalar(select(ModelSnapshot).where(
+                ModelSnapshot.experiment_id == trace.experiment_id,
+                ModelSnapshot.arm == trace.model_arm
+            ))
+            trace_requests = requests_by_trace.get(trace.id, [])
+            if not trace_requests:
+                trace_requests = [None]
+
+            for req in trace_requests:
+                req_events = events_by_request.get(req.id, []) if req else []
+                payloads = {}
+                for event in req_events:
+                    payloads.setdefault(event.event_type, []).append(event.payload or {})
+                latest = lambda event_type: (payloads.get(event_type) or [{}])[-1]
+                completed_payload = latest("request_completed")
+                first_payload = latest("first_output_received")
+                client_payload = latest("participant_stream_completed").get("client_metrics") or {}
+                queued_payload = latest("request_queued")
+                attempt_started = payloads.get("provider_attempt_started", [])
+                attempt_failed = payloads.get("provider_attempt_failed", [])
+                attempt_succeeded = payloads.get("provider_attempt_succeeded", [])
+                fallback_events = payloads.get("provider_fallback_activated", [])
+                qdisc_payload = latest("network_qdisc_measurement")
+                profile_changes = payloads.get("network_profile_changed_during_stream", []) + payloads.get("network_profile_changed_during_task", [])
+                profile = queued_payload.get("network_profile") or ((assignment.condition or {}).get("network_profile", {}) if assignment else {})
+                provider = completed_payload.get("provider") or (attempt_succeeded[-1].get("provider") if attempt_succeeded else None)
+                model = completed_payload.get("model") or (req.provider_model if req else None)
+                provider_ttft = completed_payload.get("provider_ttft_ms", first_payload.get("provider_ttft_ms"))
+                actual_prompt = req.prompt if req else None
+                actual_response = req.response_text if req else None
+                req_sheet.append([
+                    trace.experiment_id, exp.name if exp else None, participant.participant_code,
+                    trace.id, trace.assignment_id, trace.task_id, task.task_code if task else None,
+                    task.title if task else None, trace.model_arm, iso(trace.started_at),
+                    assignment.sequence_no if assignment else None, dump(assignment.condition) if assignment else None,
+                    task.prompt if task else None, task.instructions if task else None,
+                    dump(task.rubric) if task else None, task.asset_filename if task else None,
+                    task.asset_sha256 if task else None,
+                    study_session.id if study_session else None,
+                    study_session.task_version if study_session else None,
+                    study_session.task_source_sha256 if study_session else None,
+                    study_session.status if study_session else None,
+                    study_session.active_stage if study_session else None,
+                    iso(study_session.started_at) if study_session else None,
+                    iso(study_session.completed_at) if study_session else None,
+                    dump(study_session.transcript) if study_session else None,
+                    snapshot.arm if snapshot else None, snapshot.provider if snapshot else None,
+                    snapshot.model_id if snapshot else None, snapshot.repository if snapshot else None,
+                    snapshot.revision if snapshot else None, snapshot.engine_version if snapshot else None,
+                    dump(snapshot.config) if snapshot else None, snapshot.config_sha256 if snapshot else None,
+                    iso(snapshot.frozen_at) if snapshot else None,
+                    req.id if req else None, req.status if req else None, actual_prompt,
+                    len(actual_prompt or "") if req else None, actual_response,
+                    req.response_chars if req else None, provider, model,
+                    iso(req.started_at) if req else None, iso(req.completed_at) if req else None,
+                    provider_ttft, (req.ttft_ms if req and provider_ttft is None else None),
+                    completed_payload.get("total_time_to_first_output_ms", first_payload.get("total_time_to_first_output_ms")),
+                    completed_payload.get("api_admission_queue_ms", req.queue_time_ms if req else None),
+                    client_payload.get("ttft_ms"), client_payload.get("network_stream_duration_ms"),
+                    client_payload.get("presentation_complete_ms"), client_payload.get("word_pacing_ms"),
+                    client_payload.get("mean_inter_event_gap_ms"), client_payload.get("stream_event_count"),
+                    req.e2e_latency_ms if req else None,
+                    completed_payload.get("provider_attempt_duration_ms", completed_payload.get("generation_duration_ms")),
+                    completed_payload.get("visible_stream_duration_ms"),
+                    req.itl_mean_ms if req else None,
+                    completed_payload.get("tpot_ms", req.tpot_ms if req else None),
+                    req.input_tokens if req else None, req.output_tokens if req else None,
+                    completed_payload.get("output_tokens_per_second"),
+                    req.chunk_count if req else None,
+                    (round((req.chunk_count or 0) / (completed_payload.get("provider_attempt_duration_ms") / 1000), 4)
+                     if req and completed_payload.get("provider_attempt_duration_ms") and req.chunk_count else None),
+                    req.response_bytes if req else None, req.finish_reason if req else None,
+                    req.error_code if req else None, dump(profile) if profile else None,
+                    dump(profile_changes), dump(queued_payload.get("network_preparation")),
+                    dump(completed_payload.get("llm_config") or queued_payload.get("llm_config")),
+                    dump(completed_payload.get("provider_parameters_applied") or
+                         (attempt_succeeded[-1].get("provider_parameters_applied") if attempt_succeeded else None)),
+                    dump(attempt_started), dump(attempt_failed), bool(fallback_events),
+                    dump(qdisc_payload.get("wan_qdisc_deltas")), dump(qdisc_payload.get("ifb_qdisc_deltas")),
+                    qdisc_payload.get("measurement_window"),
+                    req.qoe_score if req else None, req.qoe_required if req else None,
+                    iso(req.qoe_submitted_at) if req else None, len(req_events),
+                    ";".join(event.event_type for event in req_events),
+                ])
+
+        event_sheet = wb.create_sheet(f"{prefix}_Events")
+        event_sheet.append([
+            "experiment_id", "experiment_name", "participant_code", "trace_id",
+            "request_id", "event_id", "event_type", "occurred_at_utc",
+            "client_monotonic_ms", "payload_json"
+        ])
+        for trace in traces_for_exp:
+            for event in events_by_trace.get(trace.id, []):
+                event_sheet.append([
+                    trace.experiment_id, exp.name if exp else None, participant.participant_code,
+                    trace.id, event.request_id, event.id, event.event_type, iso(event.occurred_at),
+                    event.client_monotonic_ms, dump(event.payload or {})
+                ])
+
+        survey_sheet = wb.create_sheet(f"{prefix}_Surveys")
+        survey_sheet.append([
+            "experiment_id", "participant_code", "trace_id", "questionnaire_id",
+            "instrument", "answers_json", "score", "submitted_at_utc"
+        ])
+        for q in questionnaires:
+            if q.trace_id in {t.id for t in traces_for_exp}:
+                survey_sheet.append([
+                    experiment_id, participant.participant_code, q.trace_id, q.id,
+                    q.instrument, dump(q.answers or {}), q.score, iso(q.submitted_at)
+                ])
+
+        rubric_sheet = wb.create_sheet(f"{prefix}_Rubric")
+        rubric_sheet.append([
+            "experiment_id", "participant_code", "trace_id", "rubric_score_id",
+            "criterion_scores_json", "total_score", "scorer_id", "created_at_utc"
+        ])
+        for score in rubric_scores:
+            if score.trace_id in {t.id for t in traces_for_exp}:
+                rubric_sheet.append([
+                    experiment_id, participant.participant_code, score.trace_id, score.id,
+                    dump(score.criterion_scores or {}), score.total_score, score.scorer_id,
+                    iso(getattr(score, "created_at", None))
+                ])
+
+    # Global iPerf3 probes are not participant-owned measurements. Include them
+    # only as clearly labelled contextual observations, never as request metrics.
+    probe_sheet = wb.create_sheet("Network Probe Context")
+    probe_sheet.append([
+        "attribution", "event_id", "measured_at", "probe_status", "measurement_scope",
+        "source", "server_host", "server_port", "test_bitrate", "duration_seconds",
+        "tcp_throughput_mbps", "udp_throughput_mbps", "icmp_rtt_ms", "jitter_ms",
+        "packet_loss_pct", "packets_sent", "packets_received", "bytes_sent",
+        "bytes_received", "error_code", "reason", "measurement_note", "payload_json"
+    ])
+    global_probes = (await db.scalars(
+        select(Event).where(Event.event_type == "iperf3_network_probe").order_by(Event.occurred_at)
+    )).all()
+    for event in global_probes:
+        p = event.payload or {}
+        probe_sheet.append([
+            "GLOBAL_TEMPORAL_CONTEXT_NOT_PARTICIPANT_ATTRIBUTED", event.id,
+            p.get("measured_at") or iso(event.occurred_at), p.get("probe_status"),
+            p.get("measurement_scope"), p.get("source"), p.get("server_host"),
+            p.get("server_port"), p.get("test_bitrate"), p.get("duration_seconds"),
+            p.get("tcp_throughput_mbps"), p.get("udp_throughput_mbps"),
+            p.get("icmp_rtt_ms"), p.get("jitter_ms"), p.get("packet_loss_pct"),
+            p.get("packets_sent"), p.get("packets_received"), p.get("bytes_sent"),
+            p.get("bytes_received"), p.get("error_code"), p.get("reason"),
+            p.get("measurement_note"), dump(p)
+        ])
+
+    guide = wb.create_sheet("Field Guide")
+    guide.append(["sheet_pattern", "row_grain", "contents", "interpretation"])
+    for row in [
+        ("E##_Requests", "one row per LLM request (or one trace row when no request exists)", "Participant, experiment, task, assignment, model snapshot, prompt/response, timing, token, streaming, network profile, qdisc, provider attempts and QoE fields", "Use this as the main analysis table. Request IDs and trace IDs are the join keys."),
+        ("E##_Events", "one row per recorded event", "Original event IDs, timestamps, client monotonic times and complete payload JSON", "Use this for event sequence reconstruction and parameters not promoted to request columns."),
+        ("E##_Surveys", "one row per questionnaire", "Instrument, participant answers, score and submission time", "Blank sheet means no questionnaire records were submitted for this experiment."),
+        ("E##_Rubric", "one row per rubric score", "Criterion scores, total score and scorer ID", "Blank sheet means no rubric scores were recorded."),
+        ("Network Probe Context", "one row per global iPerf3 probe", "Global idle-baseline probe values and complete payload", "These measurements are contextual only and are not attributed to this participant or a specific LLM request."),
+        ("Workbook Metadata", "one row per export property", "Participant scope, row counts, export time and interpretation notes", "Documents the exact export scope."),
+    ]:
+        guide.append(list(row))
+
+    for sheet in wb.worksheets:
+        sheet.freeze_panes = "A2"
+        sheet.auto_filter.ref = sheet.dimensions
+        sheet.sheet_view.showGridLines = False
+        for cell in sheet[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="24364B")
+            cell.alignment = Alignment(vertical="center", wrap_text=True)
+        sheet.row_dimensions[1].height = 32
+        for col_idx, column in enumerate(sheet.columns, 1):
+            letter = get_column_letter(col_idx)
+            sample = [len(str(cell.value or "")) for cell in list(column)[:150]]
+            width = min(48, max(13, (max(sample) if sample else 12) + 2))
+            sheet.column_dimensions[letter].width = width
+        for row in sheet.iter_rows(min_row=2):
+            for cell in row:
+                if isinstance(cell.value, str) and len(cell.value) > 160:
+                    cell.alignment = Alignment(vertical="top", wrap_text=True)
+
+    output = BytesIO()
+    wb.save(output)
+    safe_code = re.sub(r"[^A-Za-z0-9_-]", "_", participant.participant_code or participant_code)
+    return Response(
+        output.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="llm-qoe-participant-{safe_code}.xlsx"'}
+    )
+
+
 @app.get("/api/scorer/queue")
 async def scorer_queue(db: AsyncSession=Depends(get_db), user: User=Depends(current_user)):
     if user.role not in {"admin","scorer"}: raise HTTPException(403,"Scorer role required")
