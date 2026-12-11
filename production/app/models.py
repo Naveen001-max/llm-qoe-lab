@@ -68,10 +68,14 @@ class Assignment(Base):
     condition_order: Mapped[int] = mapped_column(Integer, default=1)
     condition: Mapped[dict] = mapped_column(JSON, default=dict)
     status: Mapped[str] = mapped_column(String(24), default="assigned")
+    attempt_no: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     assigned_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    __table_args__ = (UniqueConstraint("task_id","participant_id"),)
+    __table_args__ = (
+        UniqueConstraint("task_id", "participant_id", "attempt_no",
+                         name="uq_assignments_task_participant_attempt"),
+    )
 
 class Trace(Base):
     __tablename__ = "traces"
@@ -206,3 +210,46 @@ class StudyTaskSession(Base):
     final_reflection_requested: Mapped[bool] = mapped_column(Boolean, default=False)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ParticipantExperimentSession(Base):
+    __tablename__ = "participant_experiment_sessions"
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: uid("pes"))
+    experiment_id: Mapped[str] = mapped_column(ForeignKey("experiments.id", ondelete="CASCADE"), index=True)
+    participant_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    status: Mapped[str] = mapped_column(String(24), default="active", index=True)
+    attempt_no: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    active_assignment_id: Mapped[str | None] = mapped_column(ForeignKey("assignments.id", ondelete="SET NULL"), nullable=True)
+    active_trace_id: Mapped[str | None] = mapped_column(ForeignKey("traces.id", ondelete="SET NULL"), nullable=True)
+    active_request_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    pairing_code_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    pairing_code_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    agent_paired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    agent_last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    __table_args__ = (
+        UniqueConstraint("experiment_id", "participant_id", "attempt_no",
+                         name="uq_participant_experiment_sessions_attempt"),
+        Index("ix_participant_experiment_sessions_participant_status", "participant_id", "status"),
+    )
+
+
+class ParticipantNetworkSample(Base):
+    __tablename__ = "participant_network_samples"
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: uid("pns"))
+    session_id: Mapped[str] = mapped_column(ForeignKey("participant_experiment_sessions.id", ondelete="CASCADE"), index=True)
+    experiment_id: Mapped[str] = mapped_column(ForeignKey("experiments.id", ondelete="CASCADE"), index=True)
+    participant_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    assignment_id: Mapped[str | None] = mapped_column(ForeignKey("assignments.id", ondelete="SET NULL"), nullable=True, index=True)
+    trace_id: Mapped[str | None] = mapped_column(ForeignKey("traces.id", ondelete="SET NULL"), nullable=True, index=True)
+    request_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
+    source: Mapped[str] = mapped_column(String(48), default="windows_participant_agent")
+    sampled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    __table_args__ = (
+        Index("ix_participant_network_samples_experiment_time", "experiment_id", "sampled_at"),
+        Index("ix_participant_network_samples_participant_time", "participant_id", "sampled_at"),
+    )

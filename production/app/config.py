@@ -74,8 +74,12 @@ class Settings(BaseSettings):
     iperf3_server_host: str = "iperf3-server"
     iperf3_server_port: int = 5201
     iperf3_udp_bitrate: str = "1M"
+    participant_network_iperf3_host: str = ""
+    participant_network_iperf3_port: int = 5201
+    participant_network_iperf3_udp_bitrate: str = "1M"
     default_model: str = "llm"
     max_prompt_chars: int = 20000
+
     max_output_tokens: int = 2048
     rate_limit_per_minute: int = 30
     consent_version: str = "1.0.0"

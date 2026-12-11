@@ -102,6 +102,103 @@ def auth(header):
     if not expected or not header or not header.startswith("Bearer ") or not hmac.compare_digest(header[7:],expected):
         raise HTTPException(401,"Invalid gateway controller credential")
 
+def _tc_time_ms(value, unit):
+    number = float(value)
+    scale = {"ns": 0.000001, "us": 0.001, "ms": 1.0, "s": 1000.0}[unit]
+    return number * scale
+
+
+def _tc_rate_mbps(value, unit):
+    number = float(value)
+    scale = {"bit": 0.000001, "kbit": 0.001, "mbit": 1.0, "gbit": 1000.0}[unit.lower()]
+    return number * scale
+
+
+def inspect_qdisc_configuration(device):
+    """Read live qdisc/class configuration; counters alone cannot prove a profile was applied."""
+    qdisc_text = run(["tc", "qdisc", "show", "dev", device])
+    class_text = run(["tc", "class", "show", "dev", device], allow_fail=True)
+    netem_lines = [line.strip() for line in qdisc_text.splitlines() if re.search(r"\bqdisc\s+netem\b", line)]
+    htb_present = bool(re.search(r"\bqdisc\s+htb\b", qdisc_text))
+    delay_ms = jitter_ms = loss_pct = 0.0
+    netem_found = bool(netem_lines)
+    if netem_lines:
+        line = netem_lines[-1]
+        delay_match = re.search(r"\bdelay\s+([0-9.]+)(ns|us|ms|s)\b(?:\s+([0-9.]+)(ns|us|ms|s)\b)?", line)
+        if delay_match:
+            delay_ms = _tc_time_ms(delay_match.group(1), delay_match.group(2))
+            if delay_match.group(3) and delay_match.group(4):
+                jitter_ms = _tc_time_ms(delay_match.group(3), delay_match.group(4))
+        loss_match = re.search(r"\bloss(?:\s+random)?\s+([0-9.]+)%", line)
+        if loss_match:
+            loss_pct = float(loss_match.group(1))
+    rates = []
+    for match in re.finditer(r"\brate\s+([0-9.]+)\s*(bit|kbit|mbit|gbit)\b", class_text, re.IGNORECASE):
+        rates.append(_tc_rate_mbps(match.group(1), match.group(2)))
+    return {
+        "device": device,
+        "qdisc_output": qdisc_text,
+        "class_output": class_text,
+        "netem_found": netem_found,
+        "htb_present": htb_present,
+        "latency_ms": round(delay_ms, 6),
+        "jitter_ms": round(jitter_ms, 6),
+        "loss_pct": round(loss_pct, 6),
+        "bandwidth_mbps": round(min(rates), 6) if rates else 0.0,
+        "measurement_source": "tc qdisc show and tc class show",
+    }
+
+
+def verify_profile_configuration(cfg):
+    """Compare the requested values with live tc configuration on WAN and IFB devices."""
+    expected = cfg.model_dump()
+    checks = []
+    devices = []
+    for index, device in enumerate(INTERFACES):
+        devices.append((device, "wan_egress"))
+        if ENABLE_IFB:
+            devices.append((ifb_name(index), "ifb_ingress"))
+    for device, direction in devices:
+        actual = inspect_qdisc_configuration(device)
+        tolerance = {
+            "latency_ms": max(0.5, float(cfg.latency_ms) * 0.02),
+            "jitter_ms": max(0.5, float(cfg.jitter_ms) * 0.02),
+            "loss_pct": max(0.05, float(cfg.loss_pct) * 0.02),
+            "bandwidth_mbps": max(0.05, float(cfg.bandwidth_mbps) * 0.02),
+        }
+        comparisons = {}
+        for field in ("latency_ms", "jitter_ms", "loss_pct", "bandwidth_mbps"):
+            wanted = float(expected[field])
+            observed = float(actual[field])
+            comparisons[field] = {
+                "expected": wanted, "observed": observed,
+                "tolerance": tolerance[field],
+                "matches": abs(wanted - observed) <= tolerance[field],
+            }
+        if not actual["netem_found"]:
+            comparisons["netem_present"] = {"expected": True, "observed": False, "matches": False}
+        bandwidth_mode_matches = actual["htb_present"] == (float(cfg.bandwidth_mbps) > 0)
+        comparisons["bandwidth_qdisc_mode"] = {
+            "expected_htb": float(cfg.bandwidth_mbps) > 0,
+            "observed_htb": actual["htb_present"],
+            "matches": bandwidth_mode_matches,
+        }
+        matches = all(item.get("matches", False) for item in comparisons.values())
+        checks.append({"device": device, "direction": direction, "verified": matches,
+                       "comparisons": comparisons, "observed": actual})
+    verified = bool(checks) and all(item["verified"] for item in checks)
+    if ENABLE_IFB and len(checks) != len(INTERFACES) * 2:
+        verified = False
+    return {
+        "verified": verified,
+        "verification_source": "live tc qdisc/class configuration",
+        "verified_at_unix": __import__("time").time(),
+        "expected_profile": expected,
+        "interface_checks": checks,
+        "note": "This verifies configured qdisc parameters, not end-to-end packet outcomes. Qdisc counters and participant-side probes remain separate measurements.",
+    }
+
+
 def apply_profile(cfg):
     global IFB_INIT_ERROR
     if not INTERFACES: raise RuntimeError("QOE_TC_INTERFACES is empty")
@@ -121,8 +218,10 @@ def apply_profile(cfg):
     if ENABLE_IFB and not counters.get("ingress_supported"):
         IFB_INIT_ERROR="IFB_INGRESS_NOT_ACTIVE"
         raise RuntimeError("IFB_INGRESS_NOT_ACTIVE")
+    verification = verify_profile_configuration(cfg)
     return {"applied":True,"profile":cfg.model_dump(),"target_interfaces":INTERFACES,
-        "ingress_supported":ENABLE_IFB and len(ifbs)==len(INTERFACES),"qdisc_counters":counters}
+        "ingress_supported":ENABLE_IFB and len(ifbs)==len(INTERFACES),"qdisc_counters":counters,
+        "profile_verification":verification}
 
 def reset_to_baseline():
     baseline=Profile(latency_ms=0,jitter_ms=0,loss_pct=0,bandwidth_mbps=0)

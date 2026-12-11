@@ -113,3 +113,4 @@ th{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--mute
 .response-qoe-submit{width:100%;min-height:46px;margin-top:6px;font-weight:700}
 .response-qoe-submit:disabled{opacity:.45;cursor:not-allowed}
 .response-qoe-card>small{color:#7b8796;font-size:11px}
+\n.chip.warning{background:#fff0ee;color:#9b3c32;border:1px solid #f1c5bf}\n

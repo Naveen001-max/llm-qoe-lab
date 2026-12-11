@@ -1,5 +1,5 @@
 import asyncio, json, time, uuid, os, hashlib, re, math
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends, HTTPException, Request, Response
@@ -8,18 +8,22 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, JSONResponse
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
-import httpx, secrets, hmac
+import httpx, secrets, hmac, jwt
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_LATEST
 from .config import settings
 from .db import Base, engine, get_db, SessionLocal
-from .models import User, Experiment, Task, Assignment, Trace, ChatRequest, Questionnaire, RubricScore, Event, ModelSnapshot, StudyTaskSession, uid, utcnow
+from .models import User, Experiment, Task, Assignment, Trace, ChatRequest, Questionnaire, RubricScore, Event, ModelSnapshot, StudyTaskSession, ParticipantExperimentSession, ParticipantNetworkSample, uid, utcnow
 from .security import hash_password, verify_password, create_access_token, current_user, admin_user
 from .schemas import LoginIn, ParticipantCreate, TaskSeedIn, RandomizeIn, ChatIn, EventIn, QuestionnaireIn, RubricScoreIn, ModelFreezeIn, PrepareIn, ConsentIn
 from .telemetry import record_event
 from .protocol import NASA_TLX, P852_QOE, NETWORK_PROFILES, CONSENT_SUMMARY
 from .study_assets import discover_behaviour_profiles, database_task_records, asset_status, extract_task_stages, extract_final_reflection, build_stage_system_prompt, task_has_final_reflection
+
+class DirectParticipantAssignmentIn(BaseModel):
+    participant_id: str = Field(min_length=1, max_length=40)
+
 
 class ExperimentCreateRequest(BaseModel):
     name: str
@@ -140,6 +144,37 @@ def gemini_supports_sampling_parameters(model_id: str) -> bool:
     if "gemini-3.5-flash-lite" in model:
         return False
     return not (major > 3 or (major == 3 and minor >= 6))
+
+
+def configured_llm_provider(provider_name: str):
+    """Resolve a provider to its configured server-side slot without exposing credentials."""
+    wanted = (provider_name or "").strip().lower()
+    slots = [
+        {
+            "provider": settings.llm_provider,
+            "model": settings.llm_model,
+            "base_url": settings.llm_base_url,
+            "api_key": settings.llm_api_key,
+            "repository": settings.llm_model_repository,
+            "revision": settings.llm_model_revision,
+            "max_model_len": settings.llm_max_model_len,
+            "max_num_seqs": settings.llm_max_num_seqs,
+        },
+        {
+            "provider": settings.llm_fallback_provider,
+            "model": settings.llm_fallback_model,
+            "base_url": settings.llm_fallback_base_url,
+            "api_key": settings.llm_fallback_api_key,
+            "repository": getattr(settings, "llm_fallback_model_repository", None),
+            "revision": getattr(settings, "llm_fallback_model_revision", None),
+            "max_model_len": settings.llm_max_model_len,
+            "max_num_seqs": settings.llm_max_num_seqs,
+        },
+    ]
+    for slot in slots:
+        if (slot["provider"] or "").strip().lower() == wanted:
+            return slot
+    return None
 
 
 async def apply_gateway_profile(profile: dict):
@@ -449,6 +484,164 @@ async def clear_random_assignments(experiment_id: str, db: AsyncSession=Depends(
     }
 
 
+@app.post("/api/admin/experiments/{experiment_id}/assign-participant", status_code=201)
+async def assign_experiment_to_participant(
+    experiment_id: str,
+    body: DirectParticipantAssignmentIn,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(admin_user),
+):
+    """Idempotently assign every active task in one experiment to one selected participant."""
+    experiment = await db.get(Experiment, experiment_id)
+    if not experiment:
+        raise HTTPException(404, "Experiment not found")
+
+    participant = await db.get(User, body.participant_id)
+    if not participant or participant.role != "participant" or not participant.active:
+        raise HTTPException(404, "Active participant not found")
+    if experiment.protocol_version != settings.consent_version:
+        raise HTTPException(409, "This experiment uses an older consent protocol version. Create a new experiment using the current consent version before assigning new participants.")
+    if not participant.consent_at or participant.consent_version != settings.consent_version:
+        raise HTTPException(409, "The selected participant must accept the current study consent version before assignment.")
+
+    snapshot = await db.scalar(select(ModelSnapshot).where(
+        ModelSnapshot.experiment_id == experiment_id, ModelSnapshot.arm == "llm"))
+    if not snapshot:
+        raise HTTPException(409, "Freeze Gemini or Groq for this experiment before assigning participants.")
+    if not configured_llm_provider(snapshot.provider):
+        raise HTTPException(409, f"The frozen provider '{snapshot.provider}' is not configured on this deployment.")
+
+    tasks = (await db.scalars(select(Task).where(
+        Task.experiment_id == experiment_id, Task.active.is_(True)
+    ).order_by(Task.task_order, Task.task_code))).all()
+    if not tasks:
+        raise HTTPException(409, "This experiment has no active task templates. Load its study tasks before assigning a participant.")
+
+    lock = redis_client.lock(f"qoe:direct-assign:{experiment_id}:{participant.id}", timeout=90, blocking_timeout=15)
+    if not await lock.acquire(blocking=True):
+        raise HTTPException(503, "This participant assignment is busy. Retry in a few seconds.")
+    try:
+        existing_rows = (await db.scalars(select(Assignment).where(
+            Assignment.experiment_id == experiment_id,
+            Assignment.participant_id == participant.id
+        ).order_by(Assignment.attempt_no.desc(), Assignment.assigned_at.desc()))).all()
+        latest_by_task = {}
+        for row in existing_rows:
+            latest_by_task.setdefault(row.task_id, row)
+        if len(latest_by_task) > 0 and any(row.task_id not in {task.id for task in tasks} for row in existing_rows):
+            # Do not rewrite or delete older records if task templates changed after assignment.
+            pass
+
+        profiles = discover_behaviour_profiles() or [{
+            "id": "neutral", "name": "Neutral", "system_prompt": "", "asset_sha256": "builtin-neutral"
+        }]
+        counts = {profile["id"]: 0 for profile in profiles}
+        all_assignments = (await db.scalars(select(Assignment).where(
+            Assignment.experiment_id == experiment_id
+        ))).all()
+        assigned_people = {}
+        for row in all_assignments:
+            profile_id = (row.condition or {}).get("behaviour_profile", {}).get("id", "neutral")
+            assigned_people.setdefault(row.participant_id, profile_id)
+        for profile_id in assigned_people.values():
+            if profile_id in counts:
+                counts[profile_id] += 1
+        chosen_profile_id = min(counts, key=lambda key: (counts[key], key))
+        behaviour = next(profile for profile in profiles if profile["id"] == chosen_profile_id)
+
+        seed_material = f"{experiment.seed}:{participant.id}:{experiment.id}".encode()
+        assignment_seed = int(hashlib.sha256(seed_material).hexdigest()[:16], 16)
+        import random
+        rng = random.Random(assignment_seed)
+        task_order = list(tasks)
+        rng.shuffle(task_order)
+
+        raw_profiles = await redis_client.get("qoe:configured_network_profiles")
+        try:
+            network_profiles = json.loads(raw_profiles) if raw_profiles else NETWORK_PROFILES
+        except (TypeError, json.JSONDecodeError):
+            network_profiles = NETWORK_PROFILES
+        if not network_profiles:
+            network_profiles = [NETWORK_PROFILES[0]]
+        if not await gateway_is_ready():
+            network_profiles = [NETWORK_PROFILES[0]]
+        conditions = [{"model_arm": "llm", "network_profile": profile} for profile in network_profiles]
+        rng.shuffle(conditions)
+
+        created = 0
+        retried = 0
+        for sequence, task in enumerate(task_order, 1):
+            previous = latest_by_task.get(task.id)
+            if previous is not None and previous.status != "expired":
+                continue
+
+            if previous is not None:
+                # A retry keeps the original task order and experimental condition.
+                # The previous assignment, trace and measurements are never overwritten.
+                condition = dict(previous.condition or {})
+                condition["assignment_method"] = "administrator-explicit-single-participant-retry"
+                condition["retry_of_assignment_id"] = previous.id
+                attempt_no = previous.attempt_no + 1
+                sequence_no = previous.sequence_no
+                condition_order = previous.condition_order
+                retried += 1
+            else:
+                condition = dict(conditions[(sequence - 1) % len(conditions)])
+                condition["behaviour_profile"] = {
+                    "id": behaviour["id"],
+                    "name": behaviour["name"],
+                    "system_prompt": behaviour["system_prompt"],
+                    "asset_sha256": behaviour["asset_sha256"],
+                }
+                condition["task_prompt_sha256"] = hashlib.sha256((task.prompt or "").encode()).hexdigest()
+                condition["assignment_method"] = "administrator-explicit-single-participant"
+                condition["assignment_seed"] = assignment_seed
+                attempt_no = 1
+                sequence_no = sequence
+                condition_order = sequence
+
+            db.add(Assignment(
+                experiment_id=experiment.id,
+                task_id=task.id,
+                participant_id=participant.id,
+                sequence_no=sequence_no,
+                condition_order=condition_order,
+                condition=condition,
+                status="assigned",
+                attempt_no=attempt_no,
+            ))
+            created += 1
+
+        # Explicit assignment makes this experiment visible in the participant task selector.
+        if experiment.status in {"draft", "ready", "paused"}:
+            experiment.status = "active"
+        await db.commit()
+        return {
+            "experiment_id": experiment.id,
+            "participant_id": participant.id,
+            "participant_code": participant.participant_code,
+            "created_assignments": created,
+            "retried_assignments": retried,
+            "existing_assignments": len(existing_rows),
+            "task_count": len(tasks),
+            "provider": snapshot.provider,
+            "model_id": snapshot.model_id,
+            "experiment_status": experiment.status,
+            "message": (
+                f"Assigned {created} task attempt(s), including {retried} retry/retries, to {participant.participant_code or participant.username}."
+                if created else "This participant already has all available task assignments for this experiment. No records were changed."
+            ),
+        }
+    except Exception:
+        await db.rollback()
+        raise
+    finally:
+        try:
+            await lock.release()
+        except RedisError:
+            pass
+
+
 @app.post("/api/admin/experiments/{experiment_id}/model-freeze")
 async def freeze_models(experiment_id: str, body: ModelFreezeIn, db: AsyncSession=Depends(get_db), admin: User=Depends(admin_user)):
     """Freeze server-owned model identity; never trust provider/model settings from the browser."""
@@ -462,21 +655,27 @@ async def freeze_models(experiment_id: str, body: ModelFreezeIn, db: AsyncSessio
     runtime_config, _runtime_source = await get_llm_runtime_config()
     for item in body.models:
         arm = "llm"
-        provider = settings.llm_provider
-        model_id = settings.llm_model
-        repository = settings.llm_model_repository
-        revision = settings.llm_model_revision
-        base_url = settings.llm_base_url
-        api_key = settings.llm_api_key
-        max_model_len = settings.llm_max_model_len
-        max_num_seqs = settings.llm_max_num_seqs
+        requested_provider = (item.get("provider") or settings.llm_provider or "").strip().lower()
+        selected = configured_llm_provider(requested_provider)
+        if not selected:
+            available = sorted({
+                (settings.llm_provider or "").lower(),
+                (settings.llm_fallback_provider or "").lower(),
+            } - {""})
+            raise HTTPException(422, f"Provider '{requested_provider}' is not configured. Available providers: {', '.join(available) or 'none'}")
+        provider = selected["provider"]
+        model_id = selected["model"]
+        repository = selected["repository"]
+        revision = selected["revision"]
+        base_url = selected["base_url"]
+        api_key = selected["api_key"]
+        max_model_len = selected["max_model_len"]
+        max_num_seqs = selected["max_num_seqs"]
 
-        if not settings.llm_api_key:
-            raise HTTPException(409, "Gemini primary API key is not configured. Add GEMINI_API_KEY to .env.production; its value will not be displayed.")
-        if not settings.llm_fallback_api_key:
-            raise HTTPException(409, "Groq fallback API key is not configured. Add GROQ_API_KEY to .env.production; its value will not be displayed.")
+        if provider in {"gemini", "groq", "openai_compatible"} and not api_key:
+            raise HTTPException(409, f"{provider.upper()} API key is not configured in .env.production; the key value will not be displayed.")
         if not model_id or not base_url:
-            raise HTTPException(409, "Gemini provider, model ID and base URL must be configured server-side")
+            raise HTTPException(409, f"{provider.upper()} provider, model ID and base URL must be configured server-side")
 
         config = {
             **runtime_config,
@@ -618,7 +817,9 @@ async def _auto_assign_participant(db: AsyncSession, user: User):
         order = list(tasks); rng.shuffle(order)
         snapshot = await db.scalar(select(ModelSnapshot).where(
             ModelSnapshot.experiment_id == active.id, ModelSnapshot.arm == "llm"))
-        if snapshot and (snapshot.provider != settings.llm_provider or snapshot.model_id != settings.llm_model):
+        # Model identity is experiment-scoped. It may be either configured provider slot;
+        # never compare it to the deployment's current primary provider.
+        if not snapshot or not configured_llm_provider(snapshot.provider):
             return
         arms = ["llm"]
         raw_profiles = await redis_client.get("qoe:configured_network_profiles")
@@ -652,31 +853,40 @@ async def my_assignments(db: AsyncSession=Depends(get_db), user: User=Depends(cu
     selected_experiment = (await db.scalars(
         select(Experiment).join(Assignment, Assignment.experiment_id == Experiment.id)
         .where(Assignment.participant_id == user.id, Experiment.status == "active", Assignment.status != "completed")
-        .order_by(Experiment.created_at.desc())
+        .order_by(Assignment.assigned_at.desc(), Experiment.created_at.desc())
     )).first()
     if not selected_experiment:
         selected_experiment = (await db.scalars(
             select(Experiment).join(Assignment, Assignment.experiment_id == Experiment.id)
             .where(Assignment.participant_id == user.id, Assignment.status != "completed")
-            .order_by(Experiment.created_at.desc())
+            .order_by(Assignment.assigned_at.desc(), Experiment.created_at.desc())
         )).first()
     if not selected_experiment:
         selected_experiment = (await db.scalars(
             select(Experiment).join(Assignment, Assignment.experiment_id == Experiment.id)
             .where(Assignment.participant_id == user.id)
-            .order_by(Experiment.created_at.desc())
+            .order_by(Assignment.assigned_at.desc(), Experiment.created_at.desc())
         )).first()
     if not selected_experiment:
         return []
     rows=(await db.execute(select(Assignment,Task).join(Task,Task.id==Assignment.task_id)
                            .where(Assignment.participant_id==user.id,
                                   Assignment.experiment_id==selected_experiment.id)
-                           .order_by(Assignment.sequence_no, Task.task_order, Task.task_code))).all()
+                           .order_by(Assignment.attempt_no.desc(), Assignment.assigned_at.desc(),
+                                     Assignment.sequence_no, Task.task_order, Task.task_code))).all()
+    # Show only the latest attempt for each task. Older attempts remain in the database
+    # and continue to be included in research exports.
+    latest_by_task = {}
+    for assignment, task in rows:
+        latest_by_task.setdefault(task.id, (assignment, task))
+    latest_rows = sorted(latest_by_task.values(),
+                         key=lambda pair: (pair[0].sequence_no, pair[1].task_order, pair[1].task_code))
     result = []
-    for a, t in rows:
+    for a, t in latest_rows:
         stages = extract_task_stages(t.prompt or "")
         result.append({
-            "assignment_id": a.id, "sequence": a.sequence_no, "status": a.status, "task_id": t.id,
+            "assignment_id": a.id, "sequence": a.sequence_no, "attempt_no": a.attempt_no,
+            "status": a.status, "task_id": t.id,
             "task_code": t.task_code, "title": t.title,
             # Private task definitions remain server-side and are supplied to the LLM as system context.
             "task_mode": "staged" if stages else "chat", "stage_count": len(stages),
@@ -699,6 +909,344 @@ async def _require_previous_response_qoe(db: AsyncSession, trace_id: str):
         raise HTTPException(409, "Submit the QoE score for the previous AI response before continuing.")
 
 
+
+
+EXPERIMENT_SESSION_DURATION_SECONDS = 600
+PARTICIPANT_AGENT_PAIRING_CODE_SECONDS = 300
+
+
+def _aware_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def _experiment_session_remaining(session: ParticipantExperimentSession) -> int:
+    return max(0, int((_aware_utc(session.expires_at) - utcnow()).total_seconds() + 0.999))
+
+
+async def _expire_participant_experiment_session(db: AsyncSession, session: ParticipantExperimentSession):
+    if session.status == "active":
+        session.status = "expired"
+        # Expire only assignments that existed by this session's deadline.
+        # A retry issued after expiry must remain usable even if expiry is
+        # detected later by another participant request.
+        assignments = (await db.scalars(select(Assignment).where(
+            Assignment.experiment_id == session.experiment_id,
+            Assignment.participant_id == session.participant_id,
+            Assignment.assigned_at <= session.expires_at,
+        ))).all()
+        expired_assignment_ids = []
+        for assignment in assignments:
+            if assignment.status != "completed":
+                assignment.status = "expired"
+                expired_assignment_ids.append(assignment.id)
+        if expired_assignment_ids:
+            staged_sessions = (await db.scalars(select(StudyTaskSession).where(
+                StudyTaskSession.assignment_id.in_(expired_assignment_ids),
+                StudyTaskSession.status == "active"
+            ))).all()
+            for staged in staged_sessions:
+                staged.status = "expired"
+        session.pairing_code_hash = None
+        session.pairing_code_expires_at = None
+        await db.commit()
+
+
+async def _ensure_participant_experiment_session(
+    db: AsyncSession, assignment: Assignment, user: User, create_if_missing: bool = False
+) -> ParticipantExperimentSession:
+    # Serialize session lookup/creation so two simultaneous participant requests
+    # cannot create two active sessions for the same experiment.
+    lock = redis_client.lock(
+        f"qoe:participant-session:{assignment.experiment_id}:{user.id}",
+        timeout=30,
+        blocking_timeout=10,
+    )
+    if not await lock.acquire(blocking=True):
+        raise HTTPException(503, "The participant experiment session is busy. Retry in a few seconds.")
+    try:
+        sessions = (await db.scalars(select(ParticipantExperimentSession).where(
+            ParticipantExperimentSession.experiment_id == assignment.experiment_id,
+            ParticipantExperimentSession.participant_id == user.id
+        ).order_by(
+            ParticipantExperimentSession.attempt_no.desc(),
+            ParticipantExperimentSession.started_at.desc()
+        ).with_for_update())).all()
+
+        now = utcnow()
+        session = None
+        for candidate in sessions:
+            if candidate.status == "active" and _aware_utc(candidate.expires_at) > now:
+                session = candidate
+                break
+            if candidate.status == "active":
+                await _expire_participant_experiment_session(db, candidate)
+
+        if session is None:
+            if not create_if_missing:
+                if sessions:
+                    raise HTTPException(410, "The 10-minute experiment session has expired. Ask the study administrator to issue a fresh task attempt.")
+                raise HTTPException(409, "Open the experiment task to start its 10-minute session.")
+
+            next_attempt = max((row.attempt_no for row in sessions), default=0) + 1
+            session = ParticipantExperimentSession(
+                experiment_id=assignment.experiment_id,
+                participant_id=user.id,
+                attempt_no=next_attempt,
+                started_at=now,
+                expires_at=now + timedelta(seconds=EXPERIMENT_SESSION_DURATION_SECONDS),
+                status="active",
+            )
+            db.add(session)
+            await db.flush()
+
+        if session.active_assignment_id != assignment.id:
+            session.active_trace_id = None
+            session.active_request_id = None
+        session.active_assignment_id = assignment.id
+        # Commit while the Redis lock is still held. This makes a newly-created
+        # session visible before another request can perform its lookup.
+        await db.commit()
+        return session
+    finally:
+        try:
+            await lock.release()
+        except RedisError:
+            pass
+
+
+@app.post("/api/participant/experiment-session/start")
+async def start_participant_experiment_session(
+    body: dict, db: AsyncSession = Depends(get_db), user: User = Depends(current_user)
+):
+    if user.role != "participant" or not user.active or not user.consent_at or user.consent_version != settings.consent_version:
+        raise HTTPException(403, "Active participant with current study consent required")
+    assignment = await db.get(Assignment, str(body.get("assignment_id") or ""))
+    if not assignment or assignment.participant_id != user.id:
+        raise HTTPException(404, "Assignment not found")
+    if assignment.status == "completed":
+        raise HTTPException(409, "This task has already been completed")
+    session = await _ensure_participant_experiment_session(db, assignment, user, create_if_missing=True)
+    pairing_code = None
+    pairing_code_expires_at = None
+    if not session.agent_paired_at:
+        pairing_code = secrets.token_urlsafe(9).replace("-", "").replace("_", "").upper()
+        session.pairing_code_hash = hashlib.sha256(pairing_code.encode("utf-8")).hexdigest()
+        session.pairing_code_expires_at = utcnow() + timedelta(seconds=PARTICIPANT_AGENT_PAIRING_CODE_SECONDS)
+        pairing_code_expires_at = session.pairing_code_expires_at.isoformat()
+    await db.commit()
+    return {
+        "session_id": session.id,
+        "attempt_no": session.attempt_no,
+        "experiment_id": session.experiment_id,
+        "status": session.status,
+        "started_at": session.started_at.isoformat(),
+        "expires_at": session.expires_at.isoformat(),
+        "remaining_seconds": _experiment_session_remaining(session),
+        "duration_seconds": EXPERIMENT_SESSION_DURATION_SECONDS,
+        "pairing_code": pairing_code,
+        "pairing_code_expires_at": pairing_code_expires_at,
+        "agent_paired_at": session.agent_paired_at.isoformat() if session.agent_paired_at else None,
+        "agent_last_seen_at": session.agent_last_seen_at.isoformat() if session.agent_last_seen_at else None,
+    }
+
+
+@app.get("/api/participant/experiment-session/status")
+async def participant_experiment_session_status(
+    assignment_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(current_user)
+):
+    if user.role != "participant" or not user.active or not user.consent_at or user.consent_version != settings.consent_version:
+        raise HTTPException(403, "Active participant with current study consent required")
+    assignment = await db.get(Assignment, assignment_id)
+    if not assignment or assignment.participant_id != user.id:
+        raise HTTPException(404, "Assignment not found")
+    session = await _ensure_participant_experiment_session(db, assignment, user)
+    await db.commit()
+    return {
+        "session_id": session.id,
+        "attempt_no": session.attempt_no,
+        "experiment_id": session.experiment_id,
+        "status": session.status,
+        "started_at": session.started_at.isoformat(),
+        "expires_at": session.expires_at.isoformat(),
+        "remaining_seconds": _experiment_session_remaining(session),
+        "agent_paired_at": session.agent_paired_at.isoformat() if session.agent_paired_at else None,
+        "agent_last_seen_at": session.agent_last_seen_at.isoformat() if session.agent_last_seen_at else None,
+    }
+
+
+@app.post("/api/participant/network-agent/pair")
+async def pair_participant_network_agent(body: dict, db: AsyncSession = Depends(get_db)):
+    code = str(body.get("pairing_code") or "").strip().upper()
+    if not code or len(code) > 80:
+        raise HTTPException(422, "A valid one-time pairing code is required")
+    code_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
+    session = await db.scalar(select(ParticipantExperimentSession).where(
+        ParticipantExperimentSession.pairing_code_hash == code_hash
+    ).with_for_update())
+    if not session or not session.pairing_code_expires_at or _aware_utc(session.pairing_code_expires_at) <= utcnow():
+        raise HTTPException(401, "Pairing code is invalid or expired")
+    if session.status != "active" or _aware_utc(session.expires_at) <= utcnow():
+        await _expire_participant_experiment_session(db, session)
+        raise HTTPException(410, "The experiment session has expired")
+    user = await db.get(User, session.participant_id)
+    if not user or not user.active or not user.consent_at or user.consent_version != settings.consent_version:
+        raise HTTPException(403, "Participant account or consent is no longer active")
+    now = utcnow()
+    session.pairing_code_hash = None
+    session.pairing_code_expires_at = None
+    session.agent_paired_at = now
+    token = jwt.encode({
+        "sub": user.id,
+        "role": "participant",
+        "session_id": session.id,
+        "experiment_id": session.experiment_id,
+        "type": "participant_network_agent",
+        "iat": now,
+        "exp": _aware_utc(session.expires_at),
+    }, settings.jwt_secret, algorithm="HS256")
+    await db.commit()
+    return {
+        "access_token": token,
+        "token_type": "Bearer",
+        "expires_at": session.expires_at.isoformat(),
+        "sample_interval_seconds": 5,
+        "iperf3_target_host": settings.participant_network_iperf3_host or None,
+        "iperf3_target_port": settings.participant_network_iperf3_port,
+        "iperf3_udp_bitrate": settings.participant_network_iperf3_udp_bitrate,
+    }
+
+
+@app.get("/api/participant/network-agent/clock")
+async def participant_network_agent_clock(request: Request, db: AsyncSession = Depends(get_db)):
+    """Return authoritative UTC for client offset estimation; pair token required."""
+    authorization = request.headers.get("authorization", "")
+    if not authorization.lower().startswith("bearer "):
+        raise HTTPException(401, "Participant network-agent token required")
+    token = authorization.split(None, 1)[1].strip()
+    try:
+        claims = jwt.decode(token, settings.jwt_secret, algorithms=["HS256"])
+        if claims.get("type") != "participant_network_agent":
+            raise ValueError("wrong token type")
+    except Exception:
+        raise HTTPException(401, "Invalid or expired participant network-agent token")
+    user = await db.get(User, claims.get("sub"))
+    session = await db.get(ParticipantExperimentSession, claims.get("session_id"))
+    if not user or not user.active or not session or session.participant_id != user.id or session.experiment_id != claims.get("experiment_id"):
+        raise HTTPException(401, "Participant network-agent session is invalid")
+    if not user.consent_at or user.consent_version != settings.consent_version:
+        raise HTTPException(403, "Current study consent is required")
+    if session.status != "active" or _aware_utc(session.expires_at) <= utcnow():
+        raise HTTPException(410, "The experiment session has expired")
+    server_time = datetime.now(timezone.utc)
+    return {"server_utc": server_time.isoformat(), "clock_source": "api_host_utc", "time_scale": "UTC"}
+
+
+@app.post("/api/participant/network-agent/context")
+async def update_participant_network_agent_context(
+    body: dict, db: AsyncSession = Depends(get_db), user: User = Depends(current_user)
+):
+    if user.role != "participant" or not user.active or not user.consent_at or user.consent_version != settings.consent_version:
+        raise HTTPException(403, "Active participant with current study consent required")
+    assignment = await db.get(Assignment, str(body.get("assignment_id") or ""))
+    trace = await db.get(Trace, str(body.get("trace_id") or ""))
+    if not assignment or assignment.participant_id != user.id or not trace or trace.participant_id != user.id or trace.assignment_id != assignment.id:
+        raise HTTPException(404, "Assignment or trace not found")
+    session = await _ensure_participant_experiment_session(db, assignment, user)
+    request_id = body.get("request_id")
+    if request_id:
+        request_row = await db.get(ChatRequest, str(request_id))
+        if not request_row or request_row.trace_id != trace.id or request_row.participant_id != user.id:
+            raise HTTPException(422, "request_id does not belong to this participant trace")
+    session.active_assignment_id = assignment.id
+    session.active_trace_id = trace.id
+    session.active_request_id = str(request_id) if request_id else None
+    await db.commit()
+    return {"accepted": True}
+
+
+@app.post("/api/participant/network-agent/samples", status_code=202)
+async def receive_participant_network_agent_sample(
+    body: dict, request: Request, db: AsyncSession = Depends(get_db)
+):
+    authorization = request.headers.get("authorization", "")
+    if not authorization.lower().startswith("bearer "):
+        raise HTTPException(401, "Participant network-agent token required")
+    token = authorization.split(None, 1)[1].strip()
+    try:
+        claims = jwt.decode(token, settings.jwt_secret, algorithms=["HS256"])
+        if claims.get("type") != "participant_network_agent":
+            raise ValueError("wrong token type")
+    except Exception:
+        raise HTTPException(401, "Invalid or expired participant network-agent token")
+    user = await db.get(User, claims.get("sub"))
+    session = await db.get(ParticipantExperimentSession, claims.get("session_id"))
+    if not user or not user.active or not session or session.participant_id != user.id or session.experiment_id != claims.get("experiment_id"):
+        raise HTTPException(401, "Participant network-agent session is invalid")
+    if not user.consent_at or user.consent_version != settings.consent_version:
+        raise HTTPException(403, "Current study consent is required")
+    if session.status != "active" or _aware_utc(session.expires_at) <= utcnow():
+        await _expire_participant_experiment_session(db, session)
+        raise HTTPException(410, "The experiment session has expired")
+    sample = body.get("sample")
+    if not isinstance(sample, dict):
+        raise HTTPException(422, "sample must be a JSON object")
+    if len(json.dumps(sample, ensure_ascii=False, default=str).encode("utf-8")) > 32768:
+        raise HTTPException(413, "Network sample is too large")
+    sampled_at_raw = sample.get("sampled_at")
+    try:
+        sampled_at = datetime.fromisoformat(str(sampled_at_raw).replace("Z", "+00:00"))
+        sampled_at = _aware_utc(sampled_at)
+    except Exception:
+        sampled_at = utcnow()
+    # Attach the platform-side experimental condition to every participant sample.
+    # This makes each machine measurement independently joinable to the configured
+    # profile and the gateway's last application/verification acknowledgement.
+    assignment = await db.get(Assignment, session.active_assignment_id) if session.active_assignment_id else None
+    configured_profile = (assignment.condition or {}).get("network_profile", {}) if assignment else {}
+    active_profile = configured_profile
+    if session.active_trace_id:
+        active_profile_raw = await redis_client.get(f"qoe:active_profile:{session.active_trace_id}")
+        if active_profile_raw:
+            try:
+                active_profile = json.loads(active_profile_raw)
+            except (TypeError, ValueError):
+                active_profile = configured_profile
+    application_event = None
+    if session.active_trace_id:
+        application_event = await db.scalar(select(Event).where(
+            Event.trace_id == session.active_trace_id,
+            Event.event_type.in_(("network_profile_applied", "network_profile_changed_during_stream",
+                                  "network_profile_changed_during_task", "network_profile_verification_failed",
+                                  "network_profile_apply_failed", "network_profile_apply_rollback",
+                                  "network_profile_apply_rollback_failed", "baseline_only_no_gateway"))
+        ).order_by(Event.occurred_at.desc()).limit(1))
+    sample_payload = dict(sample)
+    sample_payload["platform_context"] = {
+        "configured_network_profile": configured_profile,
+        "active_network_profile": active_profile,
+        "gateway_profile_event_type": application_event.event_type if application_event else None,
+        "gateway_profile_event_at": application_event.occurred_at.isoformat() if application_event else None,
+        "gateway_profile_event_payload": application_event.payload if application_event else None,
+        "condition_source": "participant_assignment_and_latest_gateway_event",
+    }
+    row = ParticipantNetworkSample(
+        session_id=session.id,
+        experiment_id=session.experiment_id,
+        participant_id=user.id,
+        assignment_id=session.active_assignment_id,
+        trace_id=session.active_trace_id,
+        request_id=session.active_request_id,
+        source="windows_participant_agent",
+        sampled_at=sampled_at,
+        received_at=utcnow(),
+        payload=sample_payload,
+    )
+    session.agent_last_seen_at = utcnow()
+    db.add(row)
+    await db.commit()
+    return {"accepted": True, "sample_id": row.id}
+
+
 @app.post("/api/participant/study-task/start")
 async def start_study_task(body: StudyTaskStartIn, db: AsyncSession=Depends(get_db), user: User=Depends(current_user)):
     if user.role != "participant" or not user.consent_at or user.consent_version != settings.consent_version:
@@ -709,6 +1257,7 @@ async def start_study_task(body: StudyTaskStartIn, db: AsyncSession=Depends(get_
     task = await db.get(Task, assignment.task_id)
     if not task:
         raise HTTPException(404, "Task not found")
+    await _ensure_participant_experiment_session(db, assignment, user, create_if_missing=True)
     stages = extract_task_stages(task.prompt or "")
     if not stages:
         raise HTTPException(409, "This task does not use the staged task controller")
@@ -782,6 +1331,7 @@ async def study_task_turn(body: StudyTaskTurnIn, db: AsyncSession=Depends(get_db
         StudyTaskSession.assignment_id == body.assignment_id))
     if not assignment or assignment.participant_id != user.id or not session or session.trace_id != body.trace_id:
         raise HTTPException(404, "Staged task session not found")
+    await _ensure_participant_experiment_session(db, assignment, user)
     if session.status != "active":
         raise HTTPException(409, "Staged task session is not active")
     await _require_previous_response_qoe(db, session.trace_id)
@@ -871,6 +1421,7 @@ async def create_trace(body: dict, db: AsyncSession=Depends(get_db), user: User=
     aid=body.get("assignment_id")
     assignment=await db.get(Assignment,aid)
     if not assignment or assignment.participant_id!=user.id: raise HTTPException(404,"Assignment not found")
+    await _ensure_participant_experiment_session(db, assignment, user, create_if_missing=True)
     if assignment.status=="completed":
         raise HTTPException(409,"This task has already been completed")
     existing_trace=(await db.scalars(select(Trace).where(Trace.assignment_id==aid)
@@ -907,39 +1458,62 @@ def safe_provider_error_code(exc: Exception) -> str:
     if isinstance(exc, RuntimeError):
         value = str(exc).strip()
         return value[:80] if value else "PROVIDER_RUNTIME_ERROR"
-    return f"PROVIDER_{type(exc).__name__.upper()}"[:80]
+    if isinstance(exc, ValueError):
+        # Preserve only known safe application error codes; never expose arbitrary details.
+        value = str(exc).strip()
+        if re.fullmatch(r"(?:INFERENCE|PROVIDER)_[A-Z0-9_]{1,64}", value):
+            return value[:80]
+        return "INFERENCE_VALIDATION_ERROR"
+    return f"INFERENCE_{type(exc).__name__.upper()}"[:80]
 
 
-def safe_provider_http_diagnostic(status_code: int, content_type: str, body: bytes, messages: list[dict], body_truncated: bool = False) -> dict:
-    """Return bounded provider error metadata without persisting request content or credentials."""
+def safe_provider_http_diagnostic(
+    status_code: int, content_type: str, body: bytes, messages: list[dict],
+    body_truncated: bool = False, response_headers=None
+) -> dict:
+    """Capture bounded provider error metadata without storing prompts or credentials."""
     diagnostic = {
         "http_status": int(status_code),
         "content_type": str(content_type or "")[:120],
         "response_body_bytes_captured": len(body or b""),
         "response_body_truncated": bool(body_truncated),
     }
+    headers = response_headers or {}
+    for header_name in ("retry-after", "x-request-id", "request-id"):
+        header_value = headers.get(header_name) if hasattr(headers, "get") else None
+        if header_value:
+            diagnostic[header_name.replace("-", "_")] = str(header_value)[:160]
     try:
         decoded = json.loads((body or b"").decode("utf-8", errors="replace"))
     except (TypeError, ValueError, UnicodeDecodeError):
         diagnostic["body_format"] = "non_json"
         return diagnostic
-
-    error = decoded.get("error", decoded) if isinstance(decoded, dict) else {}
-    if not isinstance(error, dict):
-        diagnostic["body_format"] = "json_non_object_error"
+    if not isinstance(decoded, dict):
+        diagnostic["body_format"] = "json_non_object"
         return diagnostic
 
     diagnostic["body_format"] = "json"
-    for key in ("type", "code", "param"):
+    error = decoded.get("error", decoded)
+    if not isinstance(error, dict):
+        if isinstance(error, str):
+            diagnostic["error_message"] = error[:200]
+        else:
+            diagnostic["error_shape"] = type(error).__name__
+        return diagnostic
+
+    for key in ("type", "code", "param", "status"):
         value = error.get(key)
         if isinstance(value, (str, int, float)):
             diagnostic[f"error_{key}"] = str(value)[:120]
 
     message = error.get("message")
+    # Some compatible gateways nest the actual provider error one level deeper.
+    if not isinstance(message, str):
+        nested = error.get("error")
+        if isinstance(nested, dict):
+            message = nested.get("message")
     if isinstance(message, str) and message.strip():
         safe_message = message.strip()
-        # Provider validation messages occasionally echo request content. Do not persist
-        # an echoed prompt or instruction, even in truncated form.
         echoed_context = False
         for item in messages:
             content = item.get("content") if isinstance(item, dict) else None
@@ -949,21 +1523,35 @@ def safe_provider_http_diagnostic(status_code: int, content_type: str, body: byt
                 if content in safe_message:
                     echoed_context = True
                     break
-                continue
-            # Detect a provider message that repeats a substantial excerpt rather than
-            # the entire system/user message. Sample overlapping 32-character windows.
-            if any(content[offset:offset + 32] in safe_message
-                   for offset in range(0, len(content) - 31, 16)):
+            elif any(content[offset:offset + 32] in safe_message
+                     for offset in range(0, len(content) - 31, 16)):
                 echoed_context = True
                 break
         if echoed_context:
             safe_message = "[redacted: provider error echoed request context]"
         else:
-            safe_message = re.sub(r"(?i)bearer\s+[A-Za-z0-9._~+/-]+=*", "Bearer [REDACTED]", safe_message)
-            safe_message = re.sub(r"(?i)(api[_ -]?key|token|secret)(\s*[:=]\s*)[^\s,;]+", r"\1\2[REDACTED]", safe_message)
+            safe_message = re.sub(r"(?i)bearer\\s+[A-Za-z0-9._~+/-]+=*", "Bearer [REDACTED]", safe_message)
+            safe_message = re.sub(r"(?i)(api[_ -]?key|token|secret)(\\s*[:=]\\s*)[^\\s,;]+", r"\\1\\2[REDACTED]", safe_message)
             safe_message = safe_message[:400]
         diagnostic["error_message"] = safe_message
     return diagnostic
+
+
+def extract_visible_stream_text(content):
+    """Normalize OpenAI-compatible text deltas; never expose hidden reasoning fields."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") in {"text", "output_text"}:
+                value = item.get("text")
+                if isinstance(value, str):
+                    parts.append(value)
+        return "".join(parts)
+    return ""
 
 
 async def _persist_failure(request_id, trace_id, user_id, code, partial_text=""):
@@ -983,24 +1571,44 @@ async def prepare_network_profile(body: PrepareIn, db: AsyncSession=Depends(get_
     trace=await db.get(Trace,body.trace_id)
     if not assignment or assignment.participant_id!=user.id or not trace or trace.participant_id!=user.id or trace.assignment_id!=assignment.id:
         raise HTTPException(404,"Assignment or trace not found")
+    await _ensure_participant_experiment_session(db, assignment, user)
     lock_name="qoe:gateway-network-profile"
     lock=redis_client.lock(lock_name,timeout=120,blocking=False)
     acquired=await lock.acquire(blocking=False)
     if not acquired:
         raise HTTPException(409,"The shared network-emulation gateway is currently reserved by another participant. Retry shortly.")
     prepared_key=f"qoe:prepared:{trace.id}"
+    gateway_apply_attempted = False
     try:
         profile=(assignment.condition or {}).get("network_profile",{})
         has_impairment=any(float(profile.get(k,0) or 0) != 0
                            for k in ("latency_ms","jitter_ms","loss_pct","bandwidth_mbps"))
         if await gateway_is_ready():
+            gateway_apply_attempted = True
             ack=await apply_gateway_profile(profile)
         elif has_impairment:
             raise RuntimeError("GATEWAY_FULL_DUPLEX_SHAPING_NOT_READY")
         else:
             ack={"applied":False,"reason":"full_duplex_gateway_unavailable; baseline network only"}
         applied=bool(ack.get("applied", False)) if isinstance(ack,dict) else False
+        profile_verification = (ack.get("profile_verification") or {}) if isinstance(ack, dict) else {}
+        verified = bool(profile_verification.get("verified"))
+        if applied and not verified:
+            await record_event(db, trace.id, "network_profile_verification_failed", {
+                "configured_profile": profile,
+                "gateway_ack": ack,
+                "gateway_profile_applied": applied,
+                "gateway_profile_verified": False,
+                "verification_reason": "gateway_ack_did_not_confirm_live_tc_configuration",
+            }, participant_id=user.id)
+            await db.commit()
+            raise RuntimeError("GATEWAY_PROFILE_VERIFICATION_FAILED")
         if has_impairment and not applied:
+            await record_event(db, trace.id, "network_profile_apply_failed", {
+                "configured_profile": profile, "gateway_ack": ack,
+                "gateway_profile_applied": False, "gateway_profile_verified": False,
+            }, participant_id=user.id)
+            await db.commit()
             raise RuntimeError("GATEWAY_PROFILE_NOT_APPLIED")
         await redis_client.set(prepared_key,lock.local.token,ex=120)
         qdisc_start = ack.get("qdisc_counters") if isinstance(ack, dict) else None
@@ -1012,23 +1620,50 @@ async def prepare_network_profile(body: PrepareIn, db: AsyncSession=Depends(get_
         await record_event(
             db,trace.id,
             "network_profile_applied" if applied else "baseline_only_no_gateway",
-            {"network_profile":profile,"network_profile_applied":applied,
-             "network_mode":"gateway-shaped" if applied else "baseline-only",
+            {"network_profile":profile,"configured_network_profile":profile,
+             "network_profile_applied":applied,"gateway_profile_applied":applied,
+             "gateway_profile_verified":verified,
+             "network_profile_verification":profile_verification,
+             "network_mode":"gateway-shaped" if applied and verified else "baseline-only",
              "gateway_ack":ack,"qdisc_start_snapshot":qdisc_start,"lease_seconds":120},
             participant_id=user.id,
         )
         await db.commit()
         return {"prepared":True,"network_profile_applied":applied,
-                "network_mode":"gateway-shaped" if applied else "baseline-only",
+                "gateway_profile_verified":verified,
+                "network_profile_verification":profile_verification,
+                "network_mode":"gateway-shaped" if applied and verified else "baseline-only",
                 "network_profile":profile,"gateway_ack":ack,
                 "trace_id":trace.id,"lease_seconds":120}
     except Exception as exc:
+        # If a profile command partially changed the shared gateway but verification
+        # failed, attempt a verified baseline rollback before releasing the lease.
+        if gateway_apply_attempted:
+            try:
+                rollback_ack = await apply_gateway_profile({"latency_ms": 0, "jitter_ms": 0, "loss_pct": 0, "bandwidth_mbps": 0})
+                await record_event(db, trace.id, "network_profile_apply_rollback", {
+                    "failed_configured_profile": profile,
+                    "rollback_gateway_ack": rollback_ack,
+                    "rollback_verified": bool((rollback_ack.get("profile_verification") or {}).get("verified")),
+                }, participant_id=user.id)
+                await db.commit()
+            except Exception as rollback_error:
+                try:
+                    await record_event(db, trace.id, "network_profile_apply_rollback_failed", {
+                        "failed_configured_profile": profile,
+                        "rollback_error_type": type(rollback_error).__name__,
+                    }, participant_id=user.id)
+                    await db.commit()
+                except Exception:
+                    pass
         await redis_client.delete(prepared_key, "qoe:active_trace", "qoe:active_participant",
                                   f"qoe:active_profile:{trace.id}")
         try: await lock.release()
         except RedisError: pass
         if "GATEWAY_FULL_DUPLEX_SHAPING_NOT_READY" in str(exc):
             raise HTTPException(503,"Full-duplex gateway/IFB shaping is not ready; this impaired assignment was not started.")
+        if "GATEWAY_PROFILE_VERIFICATION_FAILED" in str(exc):
+            raise HTTPException(503,"The gateway accepted the commands but live tc verification did not match the requested profile; the assignment was not started.")
         if "GATEWAY_PROFILE_NOT_APPLIED" in str(exc):
             raise HTTPException(503,"The gateway did not acknowledge the requested network profile; the assignment was not started.")
         raise HTTPException(503,"Unable to prepare the assigned network profile")
@@ -1042,6 +1677,7 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
     trace=await db.get(Trace,body.trace_id)
     if not assignment or assignment.participant_id!=user.id or not trace or trace.participant_id!=user.id or trace.assignment_id!=assignment.id:
         raise HTTPException(404,"Assignment or trace not found")
+    await _ensure_participant_experiment_session(db, assignment, user)
     await _require_previous_response_qoe(db, trace.id)
     experiment_for_prompt = await db.get(Experiment, assignment.experiment_id)
     experiment_instruction_text = (experiment_for_prompt.instructions_prompt or "").strip() if experiment_for_prompt else ""
@@ -1062,15 +1698,21 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
     arm = "llm"
     frozen_model = await db.scalar(select(ModelSnapshot).where(
         ModelSnapshot.experiment_id == assignment.experiment_id, ModelSnapshot.arm == "llm"))
-    if frozen_model and (frozen_model.provider != settings.llm_provider or frozen_model.model_id != settings.llm_model):
-        raise HTTPException(409, "This experiment was frozen with a different model. Create a new experiment for the Gemini-only deployment.")
+    if not frozen_model:
+        raise HTTPException(409, "This experiment has no frozen provider/model. Ask the administrator to freeze Gemini or Groq before running participant tasks.")
+    selected_provider = configured_llm_provider(frozen_model.provider)
+    if not selected_provider:
+        raise HTTPException(409, f"The experiment's frozen provider '{frozen_model.provider}' is no longer configured. Restore its server-side configuration; do not switch providers mid-experiment.")
+    if selected_provider["model"] != frozen_model.model_id:
+        raise HTTPException(409, f"The configured {frozen_model.provider} model no longer matches this experiment's frozen model ID. Restore the frozen model configuration or create a new experiment.")
+    if not selected_provider["base_url"] or not selected_provider["api_key"]:
+        raise HTTPException(503, f"The frozen {frozen_model.provider} provider endpoint or API key is unavailable. This experiment will not fall back to another provider.")
     runtime_llm_config, runtime_config_source = await get_llm_runtime_config()
     llm_config, llm_config_source = effective_llm_config(
         runtime_llm_config, frozen_model.config if frozen_model else None, runtime_config_source)
-    if not frozen_model:
-        llm_config_source = runtime_config_source
-    base_url, model = settings.llm_base_url, settings.llm_model
-    provider = settings.llm_provider
+    base_url, model = selected_provider["base_url"], frozen_model.model_id
+    provider = frozen_model.provider
+    api_key = selected_provider["api_key"]
     assigned_task = await db.get(Task, assignment.task_id) if not study_session else None
     private_task_prompt = (assigned_task.prompt or "").strip() if assigned_task else ""
     private_task_instructions = (assigned_task.instructions or "").strip() if assigned_task else ""
@@ -1138,6 +1780,13 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                 behaviour = (assignment.condition or {}).get("behaviour_profile") or {}
                 behaviour_instruction = str(behaviour.get("system_prompt") or "").strip()
                 messages = []
+                # CP-INF-CONTEXT-FIX-20261207: avoid sending the same staged task document twice.
+                experiment_prompt_duplicates_staged_task = (
+                    bool(study_session)
+                    and bool(study_task)
+                    and bool(experiment_instruction_text)
+                    and experiment_instruction_text == (study_task.prompt or "").strip()
+                )
                 identical_experiment_task_context = (
                     not study_session
                     and bool(experiment_instruction_text)
@@ -1151,7 +1800,7 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                         "EXPERIMENT INSTRUCTIONS AND PRIVATE ASSIGNED TASK CONTEXT. The following identical document was registered as experiment guidance, task prompt, and task instructions. Treat it as authoritative internal experiment guidance and as the complete assigned-task context. Follow it throughout every response, but do not quote, reveal, or reproduce it verbatim. Present only the participant-facing task information needed to complete the activity. These rules are authoritative unless they conflict with platform safety constraints.\n\n"
                         + experiment_instruction_text})
                 else:
-                    if experiment_instruction_text:
+                    if experiment_instruction_text and not experiment_prompt_duplicates_staged_task:
                         messages.append({"role": "system", "content":
                             "EXPERIMENT INSTRUCTIONS (uploaded and registered by the administrator). Treat this document as internal experiment guidance. Follow it throughout every response, but do not quote, reveal, or reproduce the uploaded instructions verbatim. Present only the participant-facing task information needed to complete the activity. These rules are authoritative unless they conflict with platform safety constraints.\n\n"
                             + experiment_instruction_text})
@@ -1181,22 +1830,26 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                 elif study_session and (body.client_metadata or {}).get("study_task_action") == "begin":
                     messages.append({"role": "user", "content": "Begin the task now."})
 
+                # No application-level input-token ceiling. Gemini/Groq enforce their
+                # own model context and request limits. Keep bounded transcript history
+                # (last 40 messages above) and log sizes without storing prompt content.
+                context_diagnostics = {
+                    "policy": "provider_native_context_limits",
+                    "application_input_token_limit": None,
+                    "message_count": len(messages),
+                    "content_chars": sum(len(str(item.get("content") or "")) for item in messages),
+                    "staged_transcript_history_limit": 40 if study_session else 0,
+                }
+
+                # One frozen experiment -> one provider/model for every request.
+                # Provider overload/errors are surfaced; cross-provider fallback would
+                # contaminate experimental conditions and model provenance.
                 provider_candidates = [{
-                    "provider": settings.llm_provider,
-                    "base_url": settings.llm_base_url,
-                    "model": settings.llm_model,
-                    "api_key": settings.llm_api_key,
+                    "provider": provider,
+                    "base_url": base_url,
+                    "model": model,
+                    "api_key": api_key,
                 }]
-                if (settings.llm_fallback_provider == "groq" and settings.llm_fallback_base_url
-                        and settings.llm_fallback_model and settings.llm_fallback_api_key
-                        and (settings.llm_fallback_base_url != settings.llm_base_url
-                             or settings.llm_fallback_model != settings.llm_model)):
-                    provider_candidates.append({
-                        "provider": settings.llm_fallback_provider,
-                        "base_url": settings.llm_fallback_base_url,
-                        "model": settings.llm_fallback_model,
-                        "api_key": settings.llm_fallback_api_key,
-                    })
 
                 async with httpx.AsyncClient(
                     timeout=httpx.Timeout(connect=15, read=45, write=30, pool=15),
@@ -1208,6 +1861,12 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                         candidate_started = time.perf_counter()
                         candidate_first = None
                         provider_http_diagnostic = None
+                        provider_stream_diagnostic = {
+                            "data_events": 0, "json_events": 0, "choice_events": 0,
+                            "content_delta_events": 0, "empty_delta_events": 0,
+                            "non_json_data_events": 0, "delta_keys": [],
+                            "finish_reason": None, "provider_error": None,
+                        }
                         request_payload_bytes = None
                         payload = {
                             "model": actual_model,
@@ -1254,6 +1913,7 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                                 "attempt_index": candidate_index + 1,
                                 "reasoning_effort": payload.get("reasoning_effort", "provider_default"),
                                 "max_output_tokens": llm_config["max_output_tokens"],
+                                "context_diagnostics": context_diagnostics,
                                 "llm_config_source": llm_config_source,
                                 "provider_parameters_applied": {k: v for k, v in payload.items()
                                     if k not in {"messages", "model", "stream"}},
@@ -1283,10 +1943,12 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                                         bytes(error_body),
                                         messages,
                                         error_body_truncated,
+                                        resp.headers,
                                     )
                                     raise RuntimeError(f"INFERENCE_HTTP_{resp.status_code}")
 
                                 line_iterator = resp.aiter_lines().__aiter__()
+                                current_sse_event = None
                                 pending_read = asyncio.create_task(line_iterator.__anext__())
                                 last_heartbeat_at = candidate_started
                                 try:
@@ -1308,24 +1970,51 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                                         if first is None and (time.perf_counter() - candidate_started) >= 60:
                                             raise RuntimeError("PROVIDER_FIRST_TOKEN_TIMEOUT")
 
+                                        if line.startswith("event:"):
+                                            current_sse_event = line[6:].strip()[:80]
                                         if line.startswith("data:"):
                                             raw = line[5:].strip()
                                             if raw == "[DONE]":
                                                 break
+                                            provider_stream_diagnostic["data_events"] += 1
                                             try:
                                                 packet = json.loads(raw)
                                             except Exception:
+                                                provider_stream_diagnostic["non_json_data_events"] += 1
                                                 pending_read = asyncio.create_task(line_iterator.__anext__())
                                                 continue
-                                            if packet.get("usage"):
-                                                output_tokens = int(packet["usage"].get("completion_tokens") or output_tokens)
-                                                input_tokens = int(packet["usage"].get("prompt_tokens") or input_tokens)
-                                            choices = packet.get("choices") or []
+                                            provider_stream_diagnostic["json_events"] += 1
+                                            if isinstance(packet, dict) and (packet.get("error") or current_sse_event == "error"):
+                                                provider_http_diagnostic = safe_provider_http_diagnostic(
+                                                    200, "text/event-stream",
+                                                    raw.encode("utf-8")[:16384], messages,
+                                                    len(raw.encode("utf-8")) > 16384,
+                                                )
+                                                provider_stream_diagnostic["provider_error"] = {
+                                                    "shape": type(packet.get("error")).__name__,
+                                                    "event": current_sse_event or None,
+                                                }
+                                                raise RuntimeError("PROVIDER_STREAM_ERROR")
+                                            usage = packet.get("usage") if isinstance(packet, dict) else None
+                                            if isinstance(usage, dict):
+                                                output_tokens = int(usage.get("completion_tokens") or output_tokens)
+                                                input_tokens = int(usage.get("prompt_tokens") or input_tokens)
+                                            choices = packet.get("choices") or [] if isinstance(packet, dict) else []
                                             if choices:
-                                                choice = choices[0]
+                                                provider_stream_diagnostic["choice_events"] += 1
+                                                choice = choices[0] if isinstance(choices[0], dict) else {}
                                                 delta = choice.get("delta") or {}
-                                                content = delta.get("content")
+                                                if isinstance(delta, dict):
+                                                    for delta_key in delta:
+                                                        if delta_key not in provider_stream_diagnostic["delta_keys"]:
+                                                            provider_stream_diagnostic["delta_keys"].append(str(delta_key)[:80])
+                                                    content = extract_visible_stream_text(delta.get("content"))
+                                                    if not content and isinstance(delta.get("refusal"), str):
+                                                        content = delta["refusal"]
+                                                else:
+                                                    content = ""
                                                 if content:
+                                                    provider_stream_diagnostic["content_delta_events"] += 1
                                                     now = time.perf_counter()
                                                     if candidate_first is None:
                                                         candidate_first = now
@@ -1364,8 +2053,12 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                                                     })
                                                     await network_lock_obj.extend(3600, replace_ttl=True)
                                                     yield f"event: delta\ndata: {json.dumps({'request_id':request_id,'text':content,'sequence':len(response_parts),'received_monotonic_ms':(now-start)*1000})}\n\n"
+                                                else:
+                                                    provider_stream_diagnostic["empty_delta_events"] += 1
                                                 if choice.get("finish_reason"):
                                                     finish_reason = choice["finish_reason"]
+                                                    provider_stream_diagnostic["finish_reason"] = str(finish_reason)[:80]
+
 
                                         if first is None:
                                             heartbeat_now = time.perf_counter()
@@ -1381,6 +2074,18 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                                         await asyncio.gather(pending_read, return_exceptions=True)
 
                             if not response_parts:
+                                provider_stream_diagnostic["finish_reason"] = (
+                                    provider_stream_diagnostic.get("finish_reason") or finish_reason
+                                )
+                                async with SessionLocal() as session:
+                                    await record_event(session, trace.id, "provider_stream_empty_diagnostic", {
+                                        "provider": actual_provider,
+                                        "model": actual_model,
+                                        "stream_diagnostic": provider_stream_diagnostic,
+                                        "provider_http_diagnostic": provider_http_diagnostic,
+                                        "attempt_duration_ms": (time.perf_counter() - candidate_started) * 1000,
+                                    }, request_id, user.id)
+                                    await session.commit()
                                 raise RuntimeError("INFERENCE_EMPTY_STREAM")
 
                             candidate_duration_ms = (time.perf_counter() - candidate_started) * 1000
@@ -1431,9 +2136,58 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                                     "request_payload_bytes": request_payload_bytes,
                                     "request_message_count": len(messages),
                                     "request_message_content_chars": request_message_chars,
+                                    "context_diagnostics": context_diagnostics,
                                     "provider_http_diagnostic": provider_http_diagnostic,
+                                    "provider_stream_diagnostic": provider_stream_diagnostic,
                                 }, request_id, user.id)
                                 await session.commit()
+
+                            # Retry transient provider throttling/availability once on the
+                            # exact frozen provider and model. Never switch providers or
+                            # silently alter experiment conditions.
+                            http_status = None
+                            if failure_code.startswith("INFERENCE_HTTP_"):
+                                try:
+                                    http_status = int(failure_code.rsplit("_", 1)[-1])
+                                except ValueError:
+                                    pass
+                            retry_already_used = bool(candidate.get("_same_provider_retry"))
+                            retry_wait = None
+                            if http_status == 429 and not retry_already_used:
+                                retry_after = (provider_http_diagnostic or {}).get("retry_after")
+                                try:
+                                    retry_wait = float(retry_after)
+                                except (TypeError, ValueError):
+                                    retry_wait = None
+                                if retry_wait is None:
+                                    error_message = (provider_http_diagnostic or {}).get("error_message", "")
+                                    match = re.search(
+                                        r"(?:try again in|retry after|retry in)\\s*([0-9]+(?:\\.[0-9]+)?)\\s*s",
+                                        str(error_message), re.IGNORECASE
+                                    )
+                                    if match:
+                                        retry_wait = float(match.group(1))
+                            elif http_status in {502, 503, 504} and not retry_already_used:
+                                retry_after = (provider_http_diagnostic or {}).get("retry_after")
+                                try:
+                                    retry_wait = float(retry_after)
+                                except (TypeError, ValueError):
+                                    retry_wait = 2.0
+                            if retry_wait is not None and 0 < retry_wait <= 60 and not response_parts:
+                                retry_candidate = {**candidate, "_same_provider_retry": True}
+                                provider_candidates.insert(candidate_index + 1, retry_candidate)
+                                async with SessionLocal() as session:
+                                    await record_event(session, trace.id, "provider_same_model_retry_scheduled", {
+                                        "provider": actual_provider,
+                                        "model": actual_model,
+                                        "http_status": http_status,
+                                        "retry_wait_seconds": retry_wait,
+                                        "retry_policy": "one_retry_same_frozen_provider_and_model",
+                                    }, request_id, user.id)
+                                    await session.commit()
+                                yield f"event: provider_retry\ndata: {json.dumps({'request_id':request_id,'provider':actual_provider,'model':actual_model,'wait_seconds':retry_wait,'reason_code':failure_code})}\n\n"
+                                await asyncio.sleep(retry_wait + 0.25)
+                                continue
 
                             if response_parts or candidate_index >= len(provider_candidates) - 1:
                                 raise RuntimeError(failure_code)
@@ -1532,6 +2286,30 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
             raise
         except Exception as exc:
             code = safe_provider_error_code(exc)
+            # A staged "continue" advances the stage before inference so the model
+            # receives the next-stage instruction. If inference fails, restore the
+            # answered stage so retrying the same participant response cannot skip a stage.
+            failed_action = (body.client_metadata or {}).get("study_task_action")
+            answered_stage = (body.client_metadata or {}).get("study_task_answered_stage")
+            if study_session and failed_action == "continue" and isinstance(answered_stage, int):
+                try:
+                    async with SessionLocal() as rollback_session:
+                        staged_row = await rollback_session.scalar(
+                            select(StudyTaskSession).where(StudyTaskSession.trace_id == trace.id)
+                        )
+                        if (staged_row and staged_row.status == "active"
+                                and staged_row.active_stage == answered_stage + 1):
+                            staged_row.active_stage = answered_stage
+                            await record_event(rollback_session, trace.id, "study_task_stage_restored_after_inference_failure", {
+                                "restored_stage": answered_stage,
+                                "failed_request_id": request_id,
+                                "failure_code": code,
+                            }, request_id, user.id)
+                            await rollback_session.commit()
+                except Exception:
+                    # Preserve the original inference failure; rollback diagnostics
+                    # must never mask it.
+                    pass
             await _persist_failure(request_id, trace.id, user.id, code, "".join(response_parts))
             yield f"event: error\ndata: {json.dumps({'request_id':request_id,'trace_id':trace.id,'error':'Inference request failed','error_code':code})}\n\n"
         finally:
@@ -1886,15 +2664,22 @@ async def update_active_network_profile(body: LiveNetworkProfileIn, db: AsyncSes
     ack = None
     applied_now = False
     lock = None
+    gateway_apply_attempted = False
 
     try:
         if same_active_stream:
             # The participant's stream already owns the global gateway lease.
             if gateway_ready:
                 before = await get_gateway_status()
+                gateway_apply_attempted = True
                 ack = await apply_gateway_profile(profile)
                 after = await get_gateway_status()
-                applied_now = bool(isinstance(ack, dict) and ack.get("applied"))
+                applied_now = bool(isinstance(ack, dict) and ack.get("applied") and
+                                    (ack.get("profile_verification") or {}).get("verified"))
+                if ack.get("applied") and not applied_now:
+                    raise RuntimeError("GATEWAY_PROFILE_VERIFICATION_FAILED")
+                if physical_impairment and not applied_now:
+                    raise RuntimeError("GATEWAY_PROFILE_NOT_APPLIED")
             else:
                 ack = {"applied": False, "reason": "word-delay-only update; takes effect on the next response"}
         elif other_stream_active:
@@ -1908,9 +2693,13 @@ async def update_active_network_profile(body: LiveNetworkProfileIn, db: AsyncSes
                 if not await lock.acquire(blocking=False):
                     raise HTTPException(409, "The shared gateway is busy. Retry the profile change.")
                 before = await get_gateway_status()
+                gateway_apply_attempted = True
                 ack = await apply_gateway_profile(profile)
                 after = await get_gateway_status()
-                applied_now = bool(isinstance(ack, dict) and ack.get("applied"))
+                applied_now = bool(isinstance(ack, dict) and ack.get("applied") and
+                                    (ack.get("profile_verification") or {}).get("verified"))
+                if ack.get("applied") and not applied_now:
+                    raise RuntimeError("GATEWAY_PROFILE_VERIFICATION_FAILED")
                 if not applied_now:
                     raise RuntimeError("Gateway did not acknowledge the new profile")
             else:
@@ -1918,6 +2707,27 @@ async def update_active_network_profile(body: LiveNetworkProfileIn, db: AsyncSes
     except HTTPException:
         raise
     except Exception as exc:
+        if gateway_apply_attempted:
+            try:
+                rollback_profile = previous or {"latency_ms": 0, "jitter_ms": 0, "loss_pct": 0, "bandwidth_mbps": 0}
+                rollback_ack = await apply_gateway_profile(rollback_profile)
+                await record_event(db, trace.id, "network_profile_apply_rollback", {
+                    "failed_configured_profile": profile, "rollback_configured_profile": rollback_profile,
+                    "rollback_gateway_ack": rollback_ack,
+                    "rollback_verified": bool((rollback_ack.get("profile_verification") or {}).get("verified")),
+                }, participant_id=trace.participant_id)
+                await db.commit()
+            except Exception as rollback_error:
+                try:
+                    await record_event(db, trace.id, "network_profile_apply_rollback_failed", {
+                        "failed_configured_profile": profile,
+                        "rollback_error_type": type(rollback_error).__name__,
+                    }, participant_id=trace.participant_id)
+                    await db.commit()
+                except Exception:
+                    pass
+        if "GATEWAY_PROFILE_VERIFICATION_FAILED" in str(exc):
+            raise HTTPException(503, "The gateway live qdisc configuration did not match the requested profile; the change was not marked as applied.")
         raise HTTPException(503, f"Gateway profile update failed: {type(exc).__name__}")
     finally:
         if lock is not None:
@@ -1942,6 +2752,9 @@ async def update_active_network_profile(body: LiveNetworkProfileIn, db: AsyncSes
     await record_event(db, trace.id, event_type, {
         "previous_configured_profile": previous, "new_configured_profile": profile,
         "gateway_ack": ack, "gateway_status_before": before, "gateway_status_after": after,
+        "gateway_profile_applied": bool(isinstance(ack, dict) and ack.get("applied")),
+        "gateway_profile_verified": bool(isinstance(ack, dict) and (ack.get("profile_verification") or {}).get("verified")),
+        "network_profile_verification": (ack.get("profile_verification") or {}) if isinstance(ack, dict) else {},
         "applied_immediately": applied_now,
         "will_apply_on_next_response": not applied_now,
         "word_delay_effective_on": "next_response",
@@ -1962,8 +2775,12 @@ async def reset_gateway(admin: User=Depends(admin_user)):
         raise HTTPException(409,"Gateway is currently leased by a participant request")
     try:
         ack=await apply_gateway_profile({"latency_ms":0,"jitter_ms":0,"loss_pct":0,"bandwidth_mbps":0})
-        applied=bool(ack.get("applied", True)) if isinstance(ack,dict) else True
-        return {"reset":applied,"profile":"baseline","gateway_ack":ack}
+        applied=bool(ack.get("applied", False)) if isinstance(ack,dict) else False
+        verified=bool((ack.get("profile_verification") or {}).get("verified")) if isinstance(ack,dict) else False
+        if not applied or not verified:
+            raise HTTPException(503,"Gateway baseline reset was not verified against the live qdisc configuration.")
+        return {"reset":True,"profile":"baseline","gateway_profile_verified":verified,
+                "profile_verification":ack.get("profile_verification"),"gateway_ack":ack}
     finally:
         try: await lock.release()
         except RedisError: pass
@@ -2361,6 +3178,61 @@ async def export_study_workbook(
     for network_event in network_events:
         payload = network_event.payload or {}
         network_sheet.append([payload.get(k) for k in network_fields])
+    participant_network_sheet = wb.create_sheet("Participant Network Raw")
+    participant_network_sheet.append(["sample_id", "session_id", "experiment_id", "participant_code",
+        "assignment_id", "trace_id", "request_id", "sampled_at_utc", "received_at_utc",
+        "client_monotonic_ms", "clock_offset_ms_server_minus_client", "clock_uncertainty_ms",
+        "clock_sync_source", "sample_payload_json"])
+    participant_sample_query = select(ParticipantNetworkSample, User.participant_code).join(
+        User, User.id == ParticipantNetworkSample.participant_id
+    ).order_by(ParticipantNetworkSample.sampled_at)
+    if experiment_id:
+        participant_sample_query = participant_sample_query.where(ParticipantNetworkSample.experiment_id == experiment_id)
+    if task_id:
+        participant_sample_query = participant_sample_query.where(ParticipantNetworkSample.assignment_id.in_(
+            select(Assignment.id).where(Assignment.task_id == task_id)
+        ))
+    participant_sample_rows = (await db.execute(participant_sample_query)).all()
+    for sample_row, participant_code in participant_sample_rows:
+        sample_payload = sample_row.payload or {}
+        clock = sample_payload.get("clock_sync") or {}
+        participant_network_sheet.append([
+            sample_row.id, sample_row.session_id, sample_row.experiment_id, participant_code or "UNKNOWN",
+            sample_row.assignment_id, sample_row.trace_id, sample_row.request_id,
+            sample_row.sampled_at.isoformat() if sample_row.sampled_at else None,
+            sample_row.received_at.isoformat() if sample_row.received_at else None,
+            sample_payload.get("client_monotonic_ms"), clock.get("offset_ms_server_minus_client"),
+            clock.get("uncertainty_ms"), clock.get("source"),
+            json.dumps(sample_payload, ensure_ascii=False, default=str)
+        ])
+
+    dictionary = wb.create_sheet("Data Dictionary")
+    dictionary.append(["parameter_group", "parameter", "unit", "source", "availability_rule", "interpretation"])
+    dictionary_rows = [
+        ("Identity/context","participant_id","pseudonymous ID","Platform session","Always when session is valid","Never export direct account identifiers"),
+        ("Identity/context","experiment_id / session_id / task_id / request_id / trace_id / condition_id","ID","Platform DB","Where linked","Join keys; retain exact provenance"),
+        ("Identity/context","condition_applied / condition_verified","boolean","Gateway acknowledgement and verification event","Only when gateway responds","Configured condition is not proof of applied condition"),
+        ("Clock","sampled_at_utc / received_at_utc","UTC timestamp","Windows agent / API host","Always for accepted samples","Keep source timestamps distinct"),
+        ("Clock","client_monotonic_ms","ms","Windows Stopwatch","When agent supports monotonic clock","Use for within-agent intervals; not comparable across machines"),
+        ("Clock","offset_ms_server_minus_client","ms","Authenticated API clock exchange","Only when clock exchange succeeds","Server UTC minus client midpoint estimate"),
+        ("Clock","uncertainty_ms","ms","Authenticated API clock exchange","Only when clock exchange succeeds","At least half the measured round-trip time; not a precision guarantee"),
+        ("Network latency","ICMP RTT mean/min/max/stddev","ms","Windows Test-Connection","When ICMP replies exist","ICMP path metric; firewall filtering can appear as loss"),
+        ("Network latency","HTTPS RTT","ms","Browser health endpoint probe","When probe succeeds","Application endpoint RTT, not pure network RTT"),
+        ("Network jitter","UDP jitter / packet loss","ms / %","iperf3 UDP test","Only with reachable dedicated iperf3 server","Do not substitute ICMP RTT variation"),
+        ("Network throughput","TCP upload/download throughput","Mbps","iperf3 TCP","Only with reachable dedicated iperf3 server","Achieved throughput to configured test endpoint"),
+        ("Interface","link_speed_mbps / MTU / RX/TX counters","Mbps / bytes","Windows NetAdapter","When adapter reports values","Link speed is local negotiated rate, not WAN capacity"),
+        ("Interface","Wi-Fi signal / channel / band / PHY rates","% / channel / Mbps","Windows netsh wlan","When Wi-Fi diagnostics available","SSID, BSSID and MAC are deliberately excluded"),
+        ("Streaming","client TTFT / inter-event gap / visible completion","ms","Browser performance clock and SSE events","When client telemetry event exists","Inter-event gap is not token delay unless one token per event"),
+        ("Streaming","output tokens / response bytes / chunks","count / bytes","Provider usage and application stream","When reported/observed","Provider token usage may be unavailable"),
+        ("Inference","prefill / decode / GPU / batch / queue metrics","varies","Model serving runtime","Only when inference server exposes metrics","Remote hosted APIs may not expose these; keep null with reason"),
+        ("Gateway","configured delay/jitter/loss/bandwidth","ms / % / Mbps","Assignment profile","When condition is assigned","Configured values are not measured path outcomes"),
+        ("Gateway","qdisc counters/deltas","bytes / packets / count","Linux tc -s qdisc","When gateway snapshot is captured","Keep WAN and IFB counters separate; not per-flow"),
+        ("QoE/quality","QoE score / correctness / relevance / usefulness","scale / rubric","Participant questionnaire or rubric","When submitted/scored","Keep subjective rating separate from model/network metrics"),
+        ("Missingness","unavailable_reason","categorical text","Measurement producer","When field cannot be measured","Never replace unavailable with zero"),
+    ]
+    for row in dictionary_rows:
+        dictionary.append(list(row))
+
     manifest = wb.create_sheet("Export Manifest")
     manifest.append(["field", "value"])
     manifest.append(["exported_at_utc", utcnow().isoformat()])
@@ -2371,6 +3243,8 @@ async def export_study_workbook(
     manifest.append(["event_rows", len(events)])
     manifest.append(["questionnaire_rows", len(questionnaires)])
     manifest.append(["iperf3_network_measurement_rows", len(network_events)])
+    manifest.append(["participant_network_sample_rows", len(participant_sample_rows)])
+    manifest.append(["clock_synchronization", "Authenticated API UTC exchange estimates client/server offset and uncertainty. Use monotonic clocks for within-machine durations; one-way delay remains unavailable unless endpoint clock uncertainty meets a predeclared threshold."])
     manifest.append(["iperf3_probe_scope", "Global idle-baseline probes; skipped during active participant streams. Request-specific qdisc deltas and applied network profiles are in Requests and Event Ledger sheets."])
     manifest.append(["network_analytics_session_started_at", network_session_started_at.isoformat() if network_session_started_at else "all retained probe samples"])
     manifest.append(["experiment_instruction_chunks", instruction_chunk_count])

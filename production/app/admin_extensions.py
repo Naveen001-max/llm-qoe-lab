@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .db import get_db
 from .models import (User, Experiment, Task, Assignment, Trace, ChatRequest, Event,
     Questionnaire, RubricScore, ModelSnapshot, ExperimentConsent, MoralDilemmaSession,
-    StudyTaskSession, uid, utcnow)
+    StudyTaskSession, ParticipantExperimentSession, ParticipantNetworkSample, uid, utcnow)
 from .security import admin_user
 from .config import settings
 from .protocol import NETWORK_PROFILES
@@ -84,28 +84,73 @@ async def assign_experiment_to_participant(experiment_id: str, body: dict,
     tasks = (await db.scalars(select(Task).where(Task.experiment_id == experiment_id, Task.active == True)
         .order_by(Task.task_order, Task.task_code))).all()
     if not tasks: raise HTTPException(409, "This experiment has no active tasks. Register its instruction file first.")
-    existing = (await db.scalars(select(Assignment).where(Assignment.experiment_id == experiment_id,
-        Assignment.participant_id == participant_id).order_by(Assignment.sequence_no))).all()
-    all_participant_assignments = (await db.scalars(select(Assignment).where(
-        Assignment.participant_id == participant_id).order_by(Assignment.sequence_no))).all()
-    existing_task_ids = {a.task_id for a in existing}
-    next_sequence = max([a.sequence_no for a in all_participant_assignments], default=0) + 1
-    created = []
-    for task in tasks:
-        if task.id in existing_task_ids: continue
-        condition = {"model_arm": "llm", "network_profile": dict(NETWORK_PROFILES[0]),
-            "assignment_method": "admin-explicit-participant", "assigned_by": admin.id}
-        assignment = Assignment(experiment_id=experiment_id, task_id=task.id,
-            participant_id=participant_id, sequence_no=next_sequence, condition_order=next_sequence,
-            condition=condition, status="assigned")
-        db.add(assignment); created.append(assignment); next_sequence += 1
-    # Activate the selected experiment; assignment rows remain scoped to the selected participant only.
-    exp.status = "active"
-    await db.commit()
-    return {"experiment_id": experiment_id, "participant_id": participant_id,
-        "created_assignments": len(created), "already_assigned_tasks": len(existing_task_ids),
-        "task_count": len(tasks), "status": exp.status,
-        "message": "Only the selected participant received assignments."}
+
+    lock = redis_client.lock(
+        f"qoe:direct-assign:{experiment_id}:{participant_id}",
+        timeout=90,
+        blocking_timeout=15,
+    )
+    if not await lock.acquire(blocking=True):
+        raise HTTPException(503, "This participant assignment is busy. Retry in a few seconds.")
+    try:
+        existing = (await db.scalars(select(Assignment).where(Assignment.experiment_id == experiment_id,
+            Assignment.participant_id == participant_id).order_by(
+                Assignment.attempt_no.desc(), Assignment.assigned_at.desc()))).all()
+        latest_by_task = {}
+        for row in existing:
+            latest_by_task.setdefault(row.task_id, row)
+        all_participant_assignments = (await db.scalars(select(Assignment).where(
+            Assignment.participant_id == participant_id).order_by(Assignment.sequence_no))).all()
+        next_sequence = max([a.sequence_no for a in all_participant_assignments], default=0) + 1
+        created = []
+        retried = 0
+        for task in tasks:
+            previous = latest_by_task.get(task.id)
+            if previous is not None and previous.status != "expired":
+                continue
+            if previous is not None:
+                # Retain the original experimental condition and sequence for a retry.
+                condition = dict(previous.condition or {})
+                condition["assignment_method"] = "admin-explicit-participant-retry"
+                condition["retry_of_assignment_id"] = previous.id
+                sequence_no = previous.sequence_no
+                condition_order = previous.condition_order
+                attempt_no = previous.attempt_no + 1
+                retried += 1
+            else:
+                condition = {"model_arm": "llm", "network_profile": dict(NETWORK_PROFILES[0]),
+                    "assignment_method": "admin-explicit-participant", "assigned_by": admin.id}
+                sequence_no = next_sequence
+                condition_order = next_sequence
+                attempt_no = 1
+                next_sequence += 1
+            assignment = Assignment(experiment_id=experiment_id, task_id=task.id,
+                participant_id=participant_id, sequence_no=sequence_no, condition_order=condition_order,
+                condition=condition, status="assigned", attempt_no=attempt_no)
+            db.add(assignment); created.append(assignment)
+        # Activate the selected experiment; assignment rows remain scoped to the selected participant only.
+        exp.status = "active"
+        await db.commit()
+        already_assigned = sum(
+            1 for task in tasks
+            if task.id in latest_by_task and latest_by_task[task.id].status != "expired"
+        )
+        return {"experiment_id": experiment_id, "participant_id": participant_id,
+            "created_assignments": len(created), "retried_assignments": retried,
+            "already_assigned_tasks": already_assigned,
+            "task_count": len(tasks), "status": exp.status,
+            "message": (
+                f"Assigned {len(created)} task attempt(s), including {retried} retry/retries, to the selected participant."
+                if created else "No new assignments were needed; the participant already has the latest task attempts."
+            )}
+    except Exception:
+        await db.rollback()
+        raise
+    finally:
+        try:
+            await lock.release()
+        except Exception:
+            pass
 
 @router.post("/experiments/clear-all")
 async def clear_all_experiments(body: dict, db: AsyncSession = Depends(get_db), admin: User = Depends(admin_user)):
@@ -176,6 +221,9 @@ async def analytics_details(db: AsyncSession = Depends(get_db), admin: User = De
     generation_durations = []
     visible_stream_durations = []
     client_ttfts = []
+    client_network_stream_durations = []
+    total_first_output_durations = []
+    configured_word_delays = []
     participant_completion_durations = []
     word_pacing_durations = []
     network_measurements = []
@@ -187,6 +235,7 @@ async def analytics_details(db: AsyncSession = Depends(get_db), admin: User = De
         first_payload = event_payloads.get("first_output_received", {})
         client_completion_payload = event_payloads.get("participant_stream_completed", {})
         client_metrics = client_completion_payload.get("client_metrics", {})
+        rendering_payload = event_payloads.get("participant_rendering_summary", {})
         admitted_payload = event_payloads.get("inference_admitted", {})
         queued_payload = event_payloads.get("request_queued", {})
         attempts_started = [event.payload or {} for event in request_events
@@ -253,11 +302,21 @@ async def analytics_details(db: AsyncSession = Depends(get_db), admin: User = De
             generation_durations.append(float(generation_duration))
         if visible_stream_duration is not None:
             visible_stream_durations.append(float(visible_stream_duration))
-        client_ttft = client_metrics.get("ttft_ms")
-        participant_completion = client_metrics.get("presentation_complete_ms")
+        client_ttft = client_metrics.get("ttft_ms", rendering_payload.get("client_chat_ttft_ms"))
+        client_network_stream_duration = client_metrics.get("network_stream_duration_ms")
+        participant_completion = client_metrics.get("presentation_complete_ms", client_completion_payload.get("client_chat_e2e_ms"))
         word_pacing_duration = client_metrics.get("word_pacing_ms")
+        if word_pacing_duration is None and participant_completion is not None and client_network_stream_duration is not None:
+            word_pacing_duration = max(0.0, float(participant_completion) - float(client_network_stream_duration))
+        configured_word_delay = network_profile.get("word_delay_ms")
         if client_ttft is not None:
             client_ttfts.append(float(client_ttft))
+        if client_network_stream_duration is not None:
+            client_network_stream_durations.append(float(client_network_stream_duration))
+        if total_first_output is not None:
+            total_first_output_durations.append(float(total_first_output))
+        if configured_word_delay is not None:
+            configured_word_delays.append(float(configured_word_delay))
         if participant_completion is not None:
             participant_completion_durations.append(float(participant_completion))
         if word_pacing_duration is not None:
@@ -312,7 +371,7 @@ async def analytics_details(db: AsyncSession = Depends(get_db), admin: User = De
             "generation_duration_ms": generation_duration,
             "visible_stream_duration_ms": visible_stream_duration,
             "client_ttft_ms": client_ttft,
-            "client_network_stream_duration_ms": client_metrics.get("network_stream_duration_ms"),
+            "client_network_stream_duration_ms": client_network_stream_duration,
             "participant_visible_completion_ms": participant_completion,
             "word_pacing_duration_ms": word_pacing_duration,
             "client_mean_inter_event_gap_ms": client_metrics.get("mean_inter_event_gap_ms"),
@@ -375,6 +434,9 @@ async def analytics_details(db: AsyncSession = Depends(get_db), admin: User = De
             "generation_duration_ms_mean": mean(generation_durations),
             "visible_stream_duration_ms_mean": mean(visible_stream_durations),
             "client_ttft_ms_mean": mean(client_ttfts),
+            "client_network_stream_duration_ms_mean": mean(client_network_stream_durations),
+            "total_time_to_first_output_ms_mean": mean(total_first_output_durations),
+            "configured_word_delay_ms_mean": mean(configured_word_delays),
             "participant_visible_completion_ms_mean": mean(participant_completion_durations),
             "word_pacing_duration_ms_mean": mean(word_pacing_durations),
             "tokens_per_second_mean": mean(output_rates, 3),
@@ -394,6 +456,40 @@ async def analytics_details(db: AsyncSession = Depends(get_db), admin: User = De
         },
         "network_measurements": network_measurements,
     }
+
+
+
+
+@router.get("/network/participant-samples")
+async def participant_network_samples(db: AsyncSession = Depends(get_db), admin: User = Depends(admin_user)):
+    """Return recent, participant-attributed Windows interface measurements."""
+    result = await db.execute(
+        select(ParticipantNetworkSample, User.participant_code, Experiment.name, Task.task_code)
+        .join(User, User.id == ParticipantNetworkSample.participant_id)
+        .join(Experiment, Experiment.id == ParticipantNetworkSample.experiment_id)
+        .outerjoin(Assignment, Assignment.id == ParticipantNetworkSample.assignment_id)
+        .outerjoin(Task, Task.id == Assignment.task_id)
+        .order_by(ParticipantNetworkSample.sampled_at.desc())
+        .limit(250)
+    )
+    items = []
+    for sample, participant_code, experiment_name, task_code in result.all():
+        items.append({
+            "sample_id": sample.id,
+            "session_id": sample.session_id,
+            "participant_code": participant_code,
+            "experiment_id": sample.experiment_id,
+            "experiment_name": experiment_name,
+            "assignment_id": sample.assignment_id,
+            "task_code": task_code,
+            "trace_id": sample.trace_id,
+            "request_id": sample.request_id,
+            "source": sample.source,
+            "sampled_at": sample.sampled_at.isoformat(),
+            "received_at": sample.received_at.isoformat(),
+            "payload": sample.payload or {},
+        })
+    return {"count": len(items), "items": items}
 
 
 @router.post("/network/iperf3-probe")
@@ -542,3 +638,630 @@ async def export_network_csv(db: AsyncSession = Depends(get_db), admin: User = D
     for e in rows:
         p = e.payload or {}; w.writerow([p.get(k) for k in fields])
     return Response(buf.getvalue(), media_type="text/csv", headers={"Content-Disposition":"attachment; filename=llm-qoe-network-measurements.csv"})
+
+
+@router.get("/export/participant-network.csv")
+async def export_participant_network_csv(db: AsyncSession = Depends(get_db), admin: User = Depends(admin_user)):
+    from io import StringIO
+    result = await db.execute(
+        select(ParticipantNetworkSample, User.participant_code, Experiment.name, Task.task_code)
+        .join(User, User.id == ParticipantNetworkSample.participant_id)
+        .join(Experiment, Experiment.id == ParticipantNetworkSample.experiment_id)
+        .outerjoin(Assignment, Assignment.id == ParticipantNetworkSample.assignment_id)
+        .outerjoin(Task, Task.id == Assignment.task_id)
+        .order_by(ParticipantNetworkSample.sampled_at)
+    )
+    fields = [
+        "sample_id", "participant_code", "experiment_id", "experiment_name",
+        "assignment_id", "task_code", "trace_id", "request_id", "sampled_at_utc",
+        "adapter_name", "interface_type", "hardware_interface", "link_speed_mbps",
+        "rx_traffic_rate_mbps", "tx_traffic_rate_mbps", "bytes_received_total",
+        "bytes_sent_total", "packets_received", "packets_sent", "errors_in",
+        "errors_out", "drops_in", "drops_out", "wifi_signal_percent", "wifi_channel",
+        "wifi_frequency_band", "wifi_receive_rate_mbps", "wifi_transmit_rate_mbps",
+        "configured_latency_ms", "configured_jitter_ms", "configured_packet_loss_pct",
+        "configured_bandwidth_mbps", "gateway_profile_applied", "gateway_profile_verified",
+        "applied_latency_ms", "applied_jitter_ms", "applied_packet_loss_pct",
+        "applied_bandwidth_mbps", "gateway_profile_verification_json",
+        "icmp_target_host", "icmp_probes_sent", "icmp_probes_received", "icmp_rtt_mean_ms",
+        "icmp_rtt_min_ms", "icmp_rtt_max_ms", "icmp_rtt_stddev_ms",
+        "icmp_mean_abs_consecutive_rtt_delta_ms", "icmp_packet_loss_pct",
+        "tcp_upload_baseline_mbps", "tcp_download_baseline_mbps",
+        "udp_jitter_baseline_ms", "udp_packet_loss_baseline_pct", "udp_throughput_baseline_mbps",
+        "tcp_upload_near_end_mbps", "tcp_download_near_end_mbps",
+        "udp_jitter_near_end_ms", "udp_packet_loss_near_end_pct", "udp_throughput_near_end_mbps",
+        "payload_json",
+    ]
+    output = StringIO()
+    writer = csv.DictWriter(output, fieldnames=fields, extrasaction="ignore")
+    writer.writeheader()
+    for sample, participant_code, experiment_name, task_code in result.all():
+        payload = sample.payload or {}
+        interface = payload.get("interface") or {}
+        nic = interface.get("primary_interface") or {}
+        wifi = interface.get("wifi") or {}
+        icmp = payload.get("icmp_burst") or payload.get("icmp") or {}
+        platform_context = payload.get("platform_context") or {}
+        configured = platform_context.get("configured_network_profile") or {}
+        profile_event = platform_context.get("gateway_profile_event_payload") or {}
+        gateway_ack = profile_event.get("gateway_ack") or {}
+        verification = gateway_ack.get("profile_verification") or profile_event.get("network_profile_verification") or {}
+        applied_profile = gateway_ack.get("profile") or {}
+        baseline_tests = (payload.get("active_tests") or {}).get("iperf3") or {}
+        baseline_tcp_up = baseline_tests.get("tcp_upload") or baseline_tests.get("tcp") or {}
+        baseline_tcp_down = baseline_tests.get("tcp_download") or {}
+        baseline_udp = baseline_tests.get("udp") or {}
+        end_tests = (payload.get("active_tests_near_end") or {}).get("iperf3") or {}
+        end_tcp_up = end_tests.get("tcp_upload") or {}
+        end_tcp_down = end_tests.get("tcp_download") or {}
+        end_udp = end_tests.get("udp") or {}
+        writer.writerow({
+            "sample_id": sample.id, "participant_code": participant_code,
+            "experiment_id": sample.experiment_id, "experiment_name": experiment_name,
+            "assignment_id": sample.assignment_id, "task_code": task_code,
+            "trace_id": sample.trace_id, "request_id": sample.request_id,
+            "sampled_at_utc": sample.sampled_at.isoformat(),
+            "adapter_name": nic.get("name"), "interface_type": nic.get("interface_type"),
+            "hardware_interface": nic.get("hardware_interface"),
+            "link_speed_mbps": nic.get("link_speed_mbps"),
+            "rx_traffic_rate_mbps": nic.get("rx_traffic_rate_mbps"),
+            "tx_traffic_rate_mbps": nic.get("tx_traffic_rate_mbps"),
+            "bytes_received_total": nic.get("bytes_received_total"),
+            "bytes_sent_total": nic.get("bytes_sent_total"),
+            "packets_received": nic.get("packets_received"), "packets_sent": nic.get("packets_sent"),
+            "errors_in": nic.get("errors_in"), "errors_out": nic.get("errors_out"),
+            "drops_in": nic.get("drops_in"), "drops_out": nic.get("drops_out"),
+            "wifi_signal_percent": wifi.get("signal_percent"), "wifi_channel": wifi.get("channel"),
+            "wifi_frequency_band": wifi.get("frequency_band"),
+            "wifi_receive_rate_mbps": wifi.get("receive_rate_mbps"),
+            "wifi_transmit_rate_mbps": wifi.get("transmit_rate_mbps"),
+            "configured_latency_ms": configured.get("latency_ms"),
+            "configured_jitter_ms": configured.get("jitter_ms"),
+            "configured_packet_loss_pct": configured.get("loss_pct"),
+            "configured_bandwidth_mbps": configured.get("bandwidth_mbps"),
+            "gateway_profile_applied": profile_event.get("gateway_profile_applied", profile_event.get("network_profile_applied", gateway_ack.get("applied"))),
+            "gateway_profile_verified": profile_event.get("gateway_profile_verified", verification.get("verified")),
+            "applied_latency_ms": applied_profile.get("latency_ms"),
+            "applied_jitter_ms": applied_profile.get("jitter_ms"),
+            "applied_packet_loss_pct": applied_profile.get("loss_pct"),
+            "applied_bandwidth_mbps": applied_profile.get("bandwidth_mbps"),
+            "gateway_profile_verification_json": json.dumps(verification, ensure_ascii=False, default=str),
+            "icmp_target_host": icmp.get("target_host"),
+            "icmp_probes_sent": icmp.get("probes_sent"), "icmp_probes_received": icmp.get("probes_received"),
+            "icmp_rtt_mean_ms": icmp.get("rtt_mean_ms", icmp.get("rtt_ms")),
+            "icmp_rtt_min_ms": icmp.get("rtt_min_ms"), "icmp_rtt_max_ms": icmp.get("rtt_max_ms"),
+            "icmp_rtt_stddev_ms": icmp.get("rtt_stddev_ms"),
+            "icmp_mean_abs_consecutive_rtt_delta_ms": icmp.get("mean_abs_consecutive_rtt_delta_ms"),
+            "icmp_packet_loss_pct": icmp.get("packet_loss_pct"),
+            "tcp_upload_baseline_mbps": baseline_tcp_up.get("throughput_mbps"),
+            "tcp_download_baseline_mbps": baseline_tcp_down.get("throughput_mbps"),
+            "udp_jitter_baseline_ms": baseline_udp.get("jitter_ms"),
+            "udp_packet_loss_baseline_pct": baseline_udp.get("packet_loss_pct"),
+            "udp_throughput_baseline_mbps": baseline_udp.get("throughput_mbps"),
+            "tcp_upload_near_end_mbps": end_tcp_up.get("throughput_mbps"),
+            "tcp_download_near_end_mbps": end_tcp_down.get("throughput_mbps"),
+            "udp_jitter_near_end_ms": end_udp.get("jitter_ms"),
+            "udp_packet_loss_near_end_pct": end_udp.get("packet_loss_pct"),
+            "udp_throughput_near_end_mbps": end_udp.get("throughput_mbps"),
+            "payload_json": json.dumps(payload, ensure_ascii=False, default=str),
+        })
+    return Response(output.getvalue(), media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="participant-network-measurements.csv"'})
+
+
+@router.get("/export/participant/{participant_code}.xlsx")
+async def export_participant_research_workbook(
+        participant_code: str,
+        db: AsyncSession = Depends(get_db),
+        admin: User = Depends(admin_user)):
+    """Export one participant workbook with exactly one consolidated data sheet per experiment."""
+    from io import BytesIO
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    from openpyxl.utils import get_column_letter
+
+    participant = await db.scalar(select(User).where(
+        User.participant_code == participant_code, User.role == "participant"))
+    if participant is None:
+        raise HTTPException(404, "Participant code not found")
+
+    assignments = (await db.scalars(select(Assignment).where(
+        Assignment.participant_id == participant.id).order_by(Assignment.assigned_at))).all()
+    traces = (await db.scalars(select(Trace).where(
+        Trace.participant_id == participant.id).order_by(Trace.started_at))).all()
+    trace_ids = [x.id for x in traces]
+    trace_to_experiment = {x.id: x.experiment_id for x in traces}
+    assignment_to_experiment = {x.id: x.experiment_id for x in assignments}
+    experiment_ids = set(assignment_to_experiment.values()) | set(trace_to_experiment.values())
+
+    network_samples = (await db.scalars(select(ParticipantNetworkSample).where(
+        ParticipantNetworkSample.participant_id == participant.id
+    ).order_by(ParticipantNetworkSample.sampled_at))).all()
+    experiment_ids.update(x.experiment_id for x in network_samples)
+
+    consents = (await db.scalars(select(ExperimentConsent).where(
+        ExperimentConsent.participant_id == participant.id))).all()
+    experiment_ids.update(x.experiment_id for x in consents)
+
+    experiments = (await db.scalars(select(Experiment).where(
+        Experiment.id.in_(experiment_ids)).order_by(Experiment.created_at))).all() if experiment_ids else []
+    experiments_by_id = {x.id: x for x in experiments}
+    tasks = (await db.scalars(select(Task).where(
+        Task.experiment_id.in_(experiment_ids)))).all() if experiment_ids else []
+    tasks_by_id = {x.id: x for x in tasks}
+    assignments_by_id = {x.id: x for x in assignments}
+    traces_by_id = {x.id: x for x in traces}
+
+    requests = (await db.scalars(select(ChatRequest).where(
+        ChatRequest.participant_id == participant.id).order_by(ChatRequest.started_at))).all()
+    events = (await db.scalars(select(Event).where(
+        Event.trace_id.in_(trace_ids)).order_by(Event.occurred_at))).all() if trace_ids else []
+    questionnaires = (await db.scalars(select(Questionnaire).where(
+        Questionnaire.participant_id == participant.id).order_by(Questionnaire.submitted_at))).all()
+    rubric_scores = (await db.scalars(select(RubricScore).where(
+        RubricScore.trace_id.in_(trace_ids)).order_by(RubricScore.created_at))).all() if trace_ids else []
+    snapshots = (await db.scalars(select(ModelSnapshot).where(
+        ModelSnapshot.experiment_id.in_(experiment_ids)))).all() if experiment_ids else []
+    study_sessions = (await db.scalars(select(StudyTaskSession).where(
+        StudyTaskSession.participant_id == participant.id))).all()
+    moral_sessions = (await db.scalars(select(MoralDilemmaSession).where(
+        MoralDilemmaSession.participant_id == participant.id))).all()
+    participant_sessions = (await db.scalars(select(ParticipantExperimentSession).where(
+        ParticipantExperimentSession.participant_id == participant.id))).all()
+
+    consent_by_experiment = {x.experiment_id: x for x in consents}
+    study_by_trace = {x.trace_id: x for x in study_sessions}
+    moral_by_trace = {x.trace_id: x for x in moral_sessions}
+    participant_sessions_by_experiment = {}
+    for participant_session in participant_sessions:
+        participant_sessions_by_experiment.setdefault(participant_session.experiment_id, []).append(participant_session)
+    for session_rows in participant_sessions_by_experiment.values():
+        session_rows.sort(key=lambda item: (item.attempt_no, item.started_at))
+
+    def iso(value):
+        return value.isoformat() if value is not None and hasattr(value, "isoformat") else value
+
+    def json_value(value):
+        return json.dumps(value, ensure_ascii=False, default=lambda x: x.isoformat() if hasattr(x, "isoformat") else str(x)) if value is not None else None
+
+    def source_record(obj, exclude=()):
+        excluded = set(exclude)
+        return {column.name: getattr(obj, column.name) for column in obj.__table__.columns
+                if column.name not in excluded}
+
+    def add_text_chunks(exp_id, record_type, base_id, text_value, field_name, **keys):
+        if not text_value:
+            return
+        text_value = str(text_value)
+        chunk_size = 30000
+        if len(text_value) <= chunk_size and record_type != "task_instruction_chunk":
+            return
+        chunks = [text_value[i:i + chunk_size] for i in range(0, len(text_value), chunk_size)]
+        row_key_names = {"assignment_id", "task_id", "task_code", "task_title", "trace_id", "request_id"}
+        row_keys = {key: value for key, value in keys.items() if key in row_key_names}
+        payload_keys = {key: value for key, value in keys.items() if key not in row_key_names}
+        for chunk_index, chunk in enumerate(chunks, 1):
+            add(exp_id, make_row(
+                record_type, f"{base_id}:chunk:{chunk_index}", exp_id,
+                prompt=chunk, payload={"text_field": field_name, "chunk_index": chunk_index,
+                         "chunk_count": len(chunks), **payload_keys}, **row_keys,
+            ))
+
+    headers = [
+        "record_type", "record_id", "experiment_id", "experiment_name",
+        "participant_user_id", "participant_code", "assignment_id", "task_id",
+        "task_code", "task_title", "trace_id", "request_id", "occurred_at_utc",
+        "status", "provider_model", "prompt_text", "response_text", "ttft_ms",
+        "itl_mean_ms", "tpot_ms", "queue_time_ms", "server_e2e_latency_ms",
+        "input_tokens", "output_tokens", "chunk_count", "response_bytes",
+        "response_chars", "qoe_score_1_to_5", "instrument", "answers_json",
+        "payload_json", "source_record_json",
+        "configured_latency_ms", "configured_jitter_ms", "configured_packet_loss_pct",
+        "configured_bandwidth_mbps", "gateway_profile_applied", "gateway_profile_verified",
+        "applied_latency_ms", "applied_jitter_ms", "applied_packet_loss_pct",
+        "applied_bandwidth_mbps", "gateway_profile_verification_json", "gateway_qdisc_measurement_json",
+        "participant_adapter_name", "participant_interface_type", "participant_link_speed_mbps",
+        "participant_rx_traffic_rate_mbps", "participant_tx_traffic_rate_mbps",
+        "participant_wifi_signal_percent", "participant_wifi_channel", "participant_wifi_frequency_band",
+        "participant_icmp_rtt_mean_ms", "participant_icmp_rtt_stddev_ms",
+        "participant_icmp_mean_abs_rtt_delta_ms", "participant_icmp_packet_loss_pct",
+        "participant_icmp_probes_sent", "participant_icmp_probes_received",
+        "participant_tcp_upload_mbps", "participant_tcp_download_mbps",
+        "participant_udp_jitter_ms", "participant_udp_packet_loss_pct", "participant_udp_throughput_mbps",
+        "participant_tcp_upload_near_end_mbps", "participant_tcp_download_near_end_mbps",
+        "participant_udp_jitter_near_end_ms", "participant_udp_packet_loss_near_end_pct",
+        "participant_udp_throughput_near_end_mbps",
+    ]
+
+    def make_row(record_type, record_id, exp_id, occurred_at=None, assignment_id=None,
+                 task_id=None, task_code=None, task_title=None, trace_id=None,
+                 request_id=None, status=None, provider_model=None, prompt=None,
+                 response=None, ttft=None, itd=None, tpot=None, queue=None,
+                 e2e=None, input_tokens=None, output_tokens=None, chunk_count=None,
+                 response_bytes=None, response_chars=None, qoe_score=None,
+                 instrument=None, answers=None, payload=None, source=None, network_fields=None):
+        exp = experiments_by_id.get(exp_id)
+        return [
+            record_type, record_id, exp_id, getattr(exp, "name", None),
+            participant.id, participant.participant_code, assignment_id, task_id,
+            task_code, task_title, trace_id, request_id, iso(occurred_at), status,
+            provider_model, prompt, response, ttft, itd, tpot, queue, e2e,
+            input_tokens, output_tokens, chunk_count, response_bytes, response_chars,
+            qoe_score, instrument, json_value(answers), json_value(payload),
+            json_value(source) if source is not None else None,
+        ] + [((network_fields or {}).get(key)) for key in headers[32:]]
+
+    def profile_columns(configured=None, ack=None, verification=None, qdisc=None):
+        configured = configured or {}
+        ack = ack or {}
+        verification = verification or ack.get("profile_verification") or {}
+        applied = ack.get("profile") or {}
+        return {
+            "configured_latency_ms": configured.get("latency_ms"),
+            "configured_jitter_ms": configured.get("jitter_ms"),
+            "configured_packet_loss_pct": configured.get("loss_pct"),
+            "configured_bandwidth_mbps": configured.get("bandwidth_mbps"),
+            "gateway_profile_applied": ack.get("applied"),
+            "gateway_profile_verified": verification.get("verified"),
+            "applied_latency_ms": applied.get("latency_ms"),
+            "applied_jitter_ms": applied.get("jitter_ms"),
+            "applied_packet_loss_pct": applied.get("loss_pct"),
+            "applied_bandwidth_mbps": applied.get("bandwidth_mbps"),
+            "gateway_profile_verification_json": json_value(verification) if verification else None,
+            "gateway_qdisc_measurement_json": json_value(qdisc) if qdisc else None,
+        }
+
+    rows_by_experiment = {exp_id: [] for exp_id in experiment_ids}
+    counts_by_experiment = {exp_id: {} for exp_id in experiment_ids}
+
+    def add(exp_id, row):
+        if exp_id not in rows_by_experiment:
+            return
+        rows_by_experiment[exp_id].append(row)
+        counts_by_experiment[exp_id][row[0]] = counts_by_experiment[exp_id].get(row[0], 0) + 1
+
+    for exp in experiments:
+        add(exp.id, make_row("experiment", exp.id, exp.id, occurred_at=exp.created_at,
+            status=exp.status,
+            prompt=(exp.instructions_prompt or "")[:30000],
+            payload={"description": exp.description, "instruction_filename": exp.instruction_filename,
+                     "instruction_sha256": exp.instruction_sha256, "protocol_version": exp.protocol_version,
+                     "seed": exp.seed},
+            source=source_record(exp, exclude={"instructions_prompt", "ethics_approved",
+                "ethics_approval_ref", "ethics_approved_at", "ethics_approved_by"})))
+        add_text_chunks(exp.id, "experiment_instruction_chunk", exp.id,
+                        exp.instructions_prompt, "instructions_prompt",
+                        instruction_filename=exp.instruction_filename,
+                        instruction_sha256=exp.instruction_sha256)
+
+    for task in tasks:
+        add(task.experiment_id, make_row("task", task.id, task.experiment_id,
+            task_id=task.id, task_code=task.task_code, task_title=task.title,
+            status="active" if task.active else "inactive", prompt=task.prompt,
+            payload={"rubric": task.rubric, "network_profile": task.network_profile,
+                     "model_arm": task.model_arm, "task_order": task.task_order,
+                     "asset_filename": task.asset_filename, "asset_sha256": task.asset_sha256},
+            source=source_record(task, exclude={"prompt", "instructions", "rubric", "network_profile"})))
+        add_text_chunks(task.experiment_id, "task_instruction_chunk", task.id,
+                        task.instructions, "instructions", task_id=task.id, task_code=task.task_code)
+
+    for assignment in assignments:
+        task = tasks_by_id.get(assignment.task_id)
+        add(assignment.experiment_id, make_row("assignment", assignment.id, assignment.experiment_id,
+            occurred_at=assignment.assigned_at, assignment_id=assignment.id,
+            task_id=assignment.task_id, task_code=getattr(task, "task_code", None),
+            task_title=getattr(task, "title", None), status=assignment.status,
+            payload={"sequence_no": assignment.sequence_no, "condition_order": assignment.condition_order,
+                     "condition": assignment.condition, "started_at": iso(assignment.started_at),
+                     "completed_at": iso(assignment.completed_at)}, source=source_record(assignment)))
+
+    for trace in traces:
+        task = tasks_by_id.get(trace.task_id)
+        add(trace.experiment_id, make_row("trace", trace.id, trace.experiment_id,
+            occurred_at=trace.started_at, assignment_id=trace.assignment_id,
+            task_id=trace.task_id, task_code=getattr(task, "task_code", None),
+            task_title=getattr(task, "title", None), trace_id=trace.id,
+            status="recorded", payload=trace.client_metadata, source=source_record(trace)))
+
+    for request_row in requests:
+        trace = traces_by_id.get(request_row.trace_id)
+        exp_id = trace.experiment_id if trace else None
+        if not exp_id:
+            continue
+        assignment = assignments_by_id.get(trace.assignment_id) if trace else None
+        task = tasks_by_id.get(trace.task_id) if trace else None
+        trace_profile_events = [e for e in events if e.trace_id == trace.id and e.event_type in (
+            "network_profile_applied", "network_profile_changed_during_stream",
+            "network_profile_changed_during_task", "network_profile_verification_failed",
+            "network_profile_apply_failed", "network_profile_apply_rollback",
+            "network_profile_apply_rollback_failed", "baseline_only_no_gateway") and
+            (e.occurred_at <= request_row.started_at or e.request_id == request_row.id)]
+        latest_profile_event = trace_profile_events[-1] if trace_profile_events else None
+        profile_event_payload = (latest_profile_event.payload or {}) if latest_profile_event else {}
+        configured_profile = (profile_event_payload.get("configured_network_profile") or
+                              profile_event_payload.get("network_profile") or
+                              profile_event_payload.get("configured_profile") or
+                              profile_event_payload.get("new_configured_profile") or
+                              ((assignment.condition or {}).get("network_profile", {}) if assignment else {}))
+        gateway_ack = profile_event_payload.get("gateway_ack") or {}
+        request_qdisc_event = next((e for e in reversed(events) if e.request_id == request_row.id and
+                                    e.event_type in ("network_qdisc_measurement", "network_qdisc_measurement_unavailable")), None)
+        request_network_fields = profile_columns(configured_profile, gateway_ack,
+            profile_event_payload.get("network_profile_verification"), request_qdisc_event.payload if request_qdisc_event else None)
+        if "network_profile_applied" in profile_event_payload:
+            request_network_fields["gateway_profile_applied"] = profile_event_payload.get("network_profile_applied")
+        if "gateway_profile_verified" in profile_event_payload:
+            request_network_fields["gateway_profile_verified"] = profile_event_payload.get("gateway_profile_verified")
+        add(exp_id, make_row("chat_request", request_row.id, exp_id,
+            occurred_at=request_row.started_at, assignment_id=getattr(assignment, "id", None),
+            task_id=getattr(task, "id", None), task_code=getattr(task, "task_code", None),
+            task_title=getattr(task, "title", None), trace_id=request_row.trace_id,
+            request_id=request_row.id, status=request_row.status,
+            provider_model=request_row.provider_model,
+            prompt=(request_row.prompt or "")[:30000],
+            response=(request_row.response_text or "")[:30000], ttft=request_row.ttft_ms,
+            itd=request_row.itl_mean_ms, tpot=request_row.tpot_ms,
+            queue=request_row.queue_time_ms, e2e=request_row.e2e_latency_ms,
+            input_tokens=request_row.input_tokens, output_tokens=request_row.output_tokens,
+            chunk_count=request_row.chunk_count, response_bytes=request_row.response_bytes,
+            response_chars=request_row.response_chars, qoe_score=request_row.qoe_score,
+            payload={"finish_reason": request_row.finish_reason, "qoe_required": request_row.qoe_required,
+                     "qoe_submitted_at": iso(request_row.qoe_submitted_at),
+                     "first_token_at": iso(request_row.first_token_at),
+                     "completed_at": iso(request_row.completed_at), "error_code": request_row.error_code},
+            source=source_record(request_row, exclude={"prompt", "response_text"}),
+            network_fields=request_network_fields))
+        add_text_chunks(exp_id, "request_prompt_chunk", request_row.id,
+                        request_row.prompt, "prompt", trace_id=request_row.trace_id,
+                        request_id=request_row.id)
+        add_text_chunks(exp_id, "request_response_chunk", request_row.id,
+                        request_row.response_text, "response_text", trace_id=request_row.trace_id,
+                        request_id=request_row.id)
+
+    for event in events:
+        trace = traces_by_id.get(event.trace_id)
+        exp_id = trace.experiment_id if trace else None
+        if not exp_id:
+            continue
+        task = tasks_by_id.get(trace.task_id)
+        event_payload = event.payload or {}
+        event_configured = (event_payload.get("configured_network_profile") or event_payload.get("network_profile") or
+                            event_payload.get("configured_profile") or event_payload.get("new_configured_profile") or {})
+        event_ack = event_payload.get("gateway_ack") or {}
+        event_network_fields = profile_columns(event_configured, event_ack,
+            event_payload.get("network_profile_verification"), event_payload if event.event_type.startswith("network_qdisc_measurement") else None)
+        if "network_profile_applied" in event_payload:
+            event_network_fields["gateway_profile_applied"] = event_payload.get("network_profile_applied")
+        if "gateway_profile_verified" in event_payload:
+            event_network_fields["gateway_profile_verified"] = event_payload.get("gateway_profile_verified")
+        add(exp_id, make_row("event", event.id, exp_id, occurred_at=event.occurred_at,
+            assignment_id=trace.assignment_id, task_id=trace.task_id,
+            task_code=getattr(task, "task_code", None), task_title=getattr(task, "title", None),
+            trace_id=event.trace_id, request_id=event.request_id,
+            payload=event.payload, source=source_record(event, exclude={"payload"}),
+            network_fields=event_network_fields))
+
+    for questionnaire in questionnaires:
+        trace = traces_by_id.get(questionnaire.trace_id)
+        exp_id = trace.experiment_id if trace else None
+        if not exp_id:
+            continue
+        add(exp_id, make_row("questionnaire", questionnaire.id, exp_id,
+            occurred_at=questionnaire.submitted_at, assignment_id=trace.assignment_id,
+            task_id=trace.task_id, trace_id=questionnaire.trace_id,
+            instrument=questionnaire.instrument, answers=questionnaire.answers,
+            qoe_score=questionnaire.score, source=source_record(questionnaire, exclude={"answers"})))
+
+    for score in rubric_scores:
+        trace = traces_by_id.get(score.trace_id)
+        exp_id = trace.experiment_id if trace else None
+        if not exp_id:
+            continue
+        scorer = await db.get(User, score.scorer_id)
+        add(exp_id, make_row("rubric_score", score.id, exp_id,
+            occurred_at=score.created_at, assignment_id=trace.assignment_id,
+            task_id=trace.task_id, trace_id=score.trace_id,
+            qoe_score=score.total_score,
+            payload={"criterion_scores": score.criterion_scores, "blinded": score.blinded,
+                     "scorer_user_id": score.scorer_id,
+                     "scorer_code": scorer.participant_code if scorer else "STAFF"},
+            source=source_record(score, exclude={"criterion_scores"})))
+
+    for snapshot in snapshots:
+        add(snapshot.experiment_id, make_row("model_snapshot", snapshot.id, snapshot.experiment_id,
+            occurred_at=snapshot.frozen_at, provider_model=f"{snapshot.provider}/{snapshot.model_id}",
+            payload={"arm": snapshot.arm, "repository": snapshot.repository,
+                     "revision": snapshot.revision, "engine_version": snapshot.engine_version,
+                     "config": snapshot.config, "config_sha256": snapshot.config_sha256,
+                     "frozen_by_user_id": snapshot.frozen_by, "frozen_at": iso(snapshot.frozen_at)},
+            source=source_record(snapshot, exclude={"config"})))
+
+    for consent in consents:
+        add(consent.experiment_id, make_row("experiment_consent", consent.id, consent.experiment_id,
+            occurred_at=consent.accepted_at, payload={"consent_version": consent.consent_version},
+            source=source_record(consent)))
+
+    for staged in study_sessions:
+        trace = traces_by_id.get(staged.trace_id)
+        exp_id = staged.experiment_id
+        transcript_json = json_value(staged.transcript)
+        transcript_inline = staged.transcript if len(transcript_json or "") <= 30000 else None
+        add(exp_id, make_row("study_task_session", staged.id, exp_id,
+            occurred_at=staged.started_at, assignment_id=staged.assignment_id,
+            task_id=trace.task_id if trace else None, trace_id=staged.trace_id,
+            status=staged.status, payload={"task_version": staged.task_version,
+                "task_source_sha256": staged.task_source_sha256, "active_stage": staged.active_stage,
+                "transcript": transcript_inline, "transcript_chunked": transcript_inline is None,
+                "final_reflection_requested": staged.final_reflection_requested,
+                "completed_at": iso(staged.completed_at)},
+            source=source_record(staged, exclude={"transcript"})))
+        if transcript_inline is None:
+            add_text_chunks(exp_id, "study_task_transcript_chunk", staged.id,
+                            transcript_json, "transcript_json", trace_id=staged.trace_id)
+
+    for moral in moral_sessions:
+        trace = traces_by_id.get(moral.trace_id)
+        transcript_json = json_value(moral.transcript)
+        transcript_inline = moral.transcript if len(transcript_json or "") <= 30000 else None
+        add(moral.experiment_id, make_row("moral_dilemma_session", moral.id, moral.experiment_id,
+            occurred_at=moral.started_at, assignment_id=moral.assignment_id,
+            task_id=trace.task_id if trace else None, trace_id=moral.trace_id,
+            status=moral.status, payload={"task_version": moral.task_version,
+                "task_source_sha256": moral.task_source_sha256, "active_stage": moral.active_stage,
+                "transcript": transcript_inline, "transcript_chunked": transcript_inline is None,
+                "final_reflection_requested": moral.final_reflection_requested,
+                "completed_at": iso(moral.completed_at)},
+            source=source_record(moral, exclude={"transcript"})))
+        if transcript_inline is None:
+            add_text_chunks(moral.experiment_id, "moral_dilemma_transcript_chunk", moral.id,
+                            transcript_json, "transcript_json", trace_id=moral.trace_id)
+
+    for session in participant_sessions:
+        add(session.experiment_id, make_row("participant_experiment_session", session.id, session.experiment_id,
+            occurred_at=session.started_at, assignment_id=session.active_assignment_id,
+            trace_id=session.active_trace_id, request_id=session.active_request_id,
+            status=session.status, payload={"started_at": iso(session.started_at),
+                "expires_at": iso(session.expires_at), "agent_paired_at": iso(session.agent_paired_at),
+                "agent_last_seen_at": iso(session.agent_last_seen_at)},
+            source=source_record(session, exclude={"pairing_code_hash"})))
+
+    for sample in network_samples:
+        sample_payload = sample.payload or {}
+        interface = sample_payload.get("interface") or {}
+        nic = interface.get("primary_interface") or {}
+        wifi = interface.get("wifi") or {}
+        icmp = sample_payload.get("icmp_burst") or sample_payload.get("icmp") or {}
+        baseline = (sample_payload.get("active_tests") or {}).get("iperf3") or {}
+        baseline_up = baseline.get("tcp_upload") or baseline.get("tcp") or {}
+        baseline_down = baseline.get("tcp_download") or {}
+        baseline_udp = baseline.get("udp") or {}
+        platform_context = sample_payload.get("platform_context") or {}
+        sample_event = platform_context.get("gateway_profile_event_payload") or {}
+        sample_ack = sample_event.get("gateway_ack") or {}
+        sample_configured = platform_context.get("configured_network_profile") or {}
+        sample_verification = sample_ack.get("profile_verification") or sample_event.get("network_profile_verification") or {}
+        sample_network_fields = profile_columns(sample_configured, sample_ack, sample_verification)
+        if "network_profile_applied" in sample_event:
+            sample_network_fields["gateway_profile_applied"] = sample_event.get("network_profile_applied")
+        if "gateway_profile_verified" in sample_event:
+            sample_network_fields["gateway_profile_verified"] = sample_event.get("gateway_profile_verified")
+        sample_network_fields.update({
+            "participant_adapter_name": nic.get("name"),
+            "participant_interface_type": nic.get("interface_type"),
+            "participant_link_speed_mbps": nic.get("link_speed_mbps"),
+            "participant_rx_traffic_rate_mbps": nic.get("rx_traffic_rate_mbps"),
+            "participant_tx_traffic_rate_mbps": nic.get("tx_traffic_rate_mbps"),
+            "participant_wifi_signal_percent": wifi.get("signal_percent"),
+            "participant_wifi_channel": wifi.get("channel"),
+            "participant_wifi_frequency_band": wifi.get("frequency_band"),
+            "participant_icmp_rtt_mean_ms": icmp.get("rtt_mean_ms", icmp.get("rtt_ms")),
+            "participant_icmp_rtt_stddev_ms": icmp.get("rtt_stddev_ms"),
+            "participant_icmp_mean_abs_rtt_delta_ms": icmp.get("mean_abs_consecutive_rtt_delta_ms"),
+            "participant_icmp_packet_loss_pct": icmp.get("packet_loss_pct"),
+            "participant_icmp_probes_sent": icmp.get("probes_sent"),
+            "participant_icmp_probes_received": icmp.get("probes_received"),
+            "participant_tcp_upload_mbps": baseline_up.get("throughput_mbps"),
+            "participant_tcp_download_mbps": baseline_down.get("throughput_mbps"),
+            "participant_udp_jitter_ms": baseline_udp.get("jitter_ms"),
+            "participant_udp_packet_loss_pct": baseline_udp.get("packet_loss_pct"),
+            "participant_udp_throughput_mbps": baseline_udp.get("throughput_mbps"),
+            "participant_tcp_upload_near_end_mbps": ((sample_payload.get("active_tests_near_end") or {}).get("iperf3") or {}).get("tcp_upload", {}).get("throughput_mbps"),
+            "participant_tcp_download_near_end_mbps": ((sample_payload.get("active_tests_near_end") or {}).get("iperf3") or {}).get("tcp_download", {}).get("throughput_mbps"),
+            "participant_udp_jitter_near_end_ms": ((sample_payload.get("active_tests_near_end") or {}).get("iperf3") or {}).get("udp", {}).get("jitter_ms"),
+            "participant_udp_packet_loss_near_end_pct": ((sample_payload.get("active_tests_near_end") or {}).get("iperf3") or {}).get("udp", {}).get("packet_loss_pct"),
+            "participant_udp_throughput_near_end_mbps": ((sample_payload.get("active_tests_near_end") or {}).get("iperf3") or {}).get("udp", {}).get("throughput_mbps"),
+        })
+        add(sample.experiment_id, make_row("participant_network_sample", sample.id, sample.experiment_id,
+            occurred_at=sample.sampled_at, assignment_id=sample.assignment_id,
+            trace_id=sample.trace_id, request_id=sample.request_id,
+            payload={"source": sample.source, "received_at": iso(sample.received_at),
+                     "sample": sample_payload}, source=source_record(sample, exclude={"payload"}),
+            network_fields=sample_network_fields))
+
+    wb = Workbook()
+    readme = wb.active
+    readme.title = "Read Me"
+    readme_rows = [
+        ["LLM QoE Lab — Participant Research Dataset", ""],
+        ["Participant code", participant.participant_code],
+        ["Exported at UTC", utcnow().isoformat()],
+        ["Schema version", "participant-experiment-ledger-v3-network-conditions"],
+        ["Workbook structure", "One consolidated data sheet per experiment, plus this Read Me and an Experiment Manifest."],
+        ["Row model", "Each row is one source record. record_type identifies the source table; source_record_json preserves the complete source row."],
+        ["Join keys", "experiment_id, assignment_id, task_id, trace_id and request_id link records without multiplying event or request rows."],
+        ["Network attribution", "Windows participant-agent samples are linked to the participant experiment session and the active assignment/trace/request when available."],
+        ["Measurement boundaries", "Configured network profiles, live gateway qdisc verification, gateway qdisc counters, Windows interface counters, Wi-Fi signal/rates, ICMP RTT variation/loss and optional iPerf3 TCP/UDP results are separate measurement sources. Link speed is not internet bandwidth. ICMP RTT variation is not UDP jitter."],
+        ["Global probes", "Global Docker-network iPerf3 probes are not included in participant sheets because they cannot be attributed to this participant's access connection."],
+        ["Privacy", "The Windows agent does not collect SSID, BSSID, MAC address, browsing history or packet contents."],
+        ["Missing values", "Blank values mean the source did not provide a measurement. Blank is not converted to zero."],
+    ]
+    for row in readme_rows:
+        readme.append(row)
+    readme.freeze_panes = "A2"
+    readme.column_dimensions["A"].width = 28
+    readme.column_dimensions["B"].width = 120
+    readme.sheet_view.showGridLines = False
+    for cell in readme[1]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="20364B")
+
+    manifest = wb.create_sheet("Experiment Manifest")
+    manifest.append(["experiment_id", "experiment_name", "participant_session_status",
+                     "participant_session_started_at", "participant_session_expires_at",
+                     "participant_session_count", "participant_session_history_json",
+                     "data_sheet", "record_count", "record_counts_json"])
+    for exp_no, exp in enumerate(experiments, 1):
+        sheet_name = f"E{exp_no:02d}_Data"
+        ws = wb.create_sheet(sheet_name)
+        ws.append(headers)
+        exp_rows = rows_by_experiment.get(exp.id, [])
+        exp_rows.sort(key=lambda row: (row[12] is None, str(row[12] or ""), row[0], row[1]))
+        for row in exp_rows:
+            ws.append(row)
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = ws.dimensions
+        ws.sheet_view.showGridLines = False
+        ws.row_dimensions[1].height = 34
+        for cell in ws[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="20364B")
+            cell.alignment = Alignment(wrap_text=True, vertical="center")
+        for col_idx, column in enumerate(ws.columns, 1):
+            sample_cells = list(column[:201])
+            width = min(48, max(13, max((len(str(c.value or "")) for c in sample_cells), default=10) + 2))
+            ws.column_dimensions[get_column_letter(col_idx)].width = width
+        session_rows = participant_sessions_by_experiment.get(exp.id, [])
+        session = session_rows[-1] if session_rows else None
+        session_history = [{
+            "session_id": item.id,
+            "attempt_no": item.attempt_no,
+            "status": item.status,
+            "started_at": iso(item.started_at),
+            "expires_at": iso(item.expires_at),
+            "active_assignment_id": item.active_assignment_id,
+            "active_trace_id": item.active_trace_id,
+        } for item in session_rows]
+        manifest.append([
+            exp.id, exp.name, getattr(session, "status", None),
+            iso(getattr(session, "started_at", None)), iso(getattr(session, "expires_at", None)),
+            len(session_rows), json_value(session_history),
+            sheet_name, len(exp_rows), json_value(counts_by_experiment.get(exp.id, {})),
+        ])
+
+    manifest.freeze_panes = "A2"
+    manifest.auto_filter.ref = manifest.dimensions
+    manifest.sheet_view.showGridLines = False
+    for cell in manifest[1]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="20364B")
+    for col_idx, column in enumerate(manifest.columns, 1):
+        sample_cells = list(column[:201])
+        width = min(48, max(14, max((len(str(c.value or "")) for c in sample_cells), default=10) + 2))
+        manifest.column_dimensions[get_column_letter(col_idx)].width = width
+
+    output = BytesIO()
+    wb.save(output)
+    safe_code = re.sub(r"[^A-Za-z0-9_-]", "_", participant.participant_code or "participant")
+    filename = f"llm-qoe-participant-{safe_code}-experiment-ledger.xlsx"
+    return Response(output.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'})

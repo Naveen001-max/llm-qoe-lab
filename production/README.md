@@ -67,3 +67,29 @@ Run `bash production/run_full_validation.sh` from the repository root. It valida
 - Keep PostgreSQL, Redis, Prometheus and Grafana private.
 - Use encrypted backups and define data-retention/deletion rules.
 - The software package is not proof of a physically installed gateway, verified traffic path, ethics approval or validated human-subject study.
+
+
+## Participant experiment session and Windows network agent
+
+Each participant receives a persistent **10-minute session per experiment**, beginning when they first open a task in that experiment. The timer is shared across that participant's tasks in the same experiment and enforced by the API, not only by the browser. At expiry, new task starts and new AI requests are rejected; a response stream already in progress is allowed to finish.
+
+The Windows participant agent is separate from the Ubuntu gateway agent:
+
+- The Windows agent runs on the participant's own Windows computer.
+- It samples active network adapters, link speed, interface byte/packet counters, errors/drops and per-interval traffic-rate estimates.
+- Where Windows exposes them, it records Wi-Fi signal percentage, radio type, channel, frequency band and receive/transmit rates.
+- It periodically measures ICMP RTT to the public research-platform host.
+- It runs one short TCP and one UDP iPerf3 test at agent startup only when a dedicated participant-reachable iPerf3 server is configured.
+- It does not collect SSID, BSSID, MAC address, local IP addresses, browsing history or packet contents.
+
+The participant task screen displays a single-use pairing code and a download link for the Windows agent. Pairing codes expire after five minutes; the agent token is scoped to that participant's experiment session and expires with the 10-minute session. The agent posts samples over HTTPS. Samples are joined to the active participant, experiment, assignment, trace and request where available.
+
+### Optional participant-reachable iPerf3 server
+
+Set `PARTICIPANT_NETWORK_IPERF3_HOST`, `PARTICIPANT_NETWORK_IPERF3_PORT` and `PARTICIPANT_NETWORK_IPERF3_UDP_BITRATE` in the local `.env.production` only if a dedicated iPerf3 server is reachable from participant computers. Start that server in `iperf3 -s` mode and allow the configured TCP and UDP port through its firewall. Do not use the internal Compose `iperf3-server` for participant-side tests: it is on the private Docker inference network and measures a different segment.
+
+Without this external server, the agent still captures local adapter and Wi-Fi diagnostics, but active TCP throughput and UDP jitter/loss are reported as unavailable. The Windows agent's startup tests add traffic and are explicitly timestamped; they are not repeated during the experiment.
+
+### Participant workbooks
+
+Admin → Data Exports now lists participant-specific workbook downloads. Each participant workbook contains a Read Me, an Experiment Manifest and exactly one consolidated data sheet per experiment. Each row represents one source record (`record_type` identifies it), while `source_record_json` preserves the complete source record and the common join columns retain experiment, assignment, task, trace and request identifiers. Participant network samples are included in the corresponding experiment sheet. Global Docker-network probes are excluded from participant workbooks because they are not attributable to an individual participant's access connection.
