@@ -85,7 +85,7 @@ function Convert-LinkSpeedToMbps([string]$Value) {
 
 $PreviousCounters = @{}
 function Get-InterfaceSnapshot {
-    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $nowMonoMs = [System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency
     $route = Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue |
         Sort-Object RouteMetric | Select-Object -First 1
     $defaultAdapter = $null
@@ -108,13 +108,13 @@ function Get-InterfaceSnapshot {
             $txRate = $null
             $rxRate = $null
             if ($null -ne $previous) {
-                $elapsed = [math]::Max(0.001, ($now - $previous.At) / 1000.0)
+                $elapsed = [math]::Max(0.001, ($nowMonoMs - $previous.AtMonoMs) / 1000.0)
                 $sentDelta = [math]::Max(0, $sent - $previous.Sent)
                 $receivedDelta = [math]::Max(0, $received - $previous.Received)
                 $txRate = [math]::Round(($sentDelta * 8 / $elapsed / 1000000), 4)
                 $rxRate = [math]::Round(($receivedDelta * 8 / $elapsed / 1000000), 4)
             }
-            $PreviousCounters[$adapter.Name] = @{ At = $now; Sent = $sent; Received = $received }
+            $PreviousCounters[$adapter.Name] = @{ AtMonoMs = $nowMonoMs; Sent = $sent; Received = $received }
 
             $interfaceType = "other"
             if ($adapter.Name -match "Wi-?Fi|Wireless|WLAN" -or $adapter.InterfaceDescription -match "Wireless|802\.11") {
@@ -312,7 +312,72 @@ $Token = [string]$PairResult.access_token
 $ExpiresAt = [DateTimeOffset]::Parse([string]$PairResult.expires_at).UtcDateTime
 $Headers = @{ Authorization = "Bearer $Token" }
 $ParsedServer = [Uri]$BaseUrl
+
+# WINDOWS MONOTONIC CLOCK SYNC
+function Get-ClockSync {
+    $samples = @()
+    for ($i = 0; $i -lt 5; $i++) {
+        $clientSendUtc = [DateTimeOffset]::UtcNow
+        $monoStart = [System.Diagnostics.Stopwatch]::GetTimestamp()
+        try {
+            $clock = Invoke-RestMethod -Uri "$BaseUrl/api/participant/network-agent/clock" `
+                -Method Get -Headers $Headers -TimeoutSec 10
+            $monoEnd = [System.Diagnostics.Stopwatch]::GetTimestamp()
+            $clientReceiveUtc = [DateTimeOffset]::UtcNow
+
+            $serverReceiveUtc = [DateTimeOffset]::Parse([string]$clock.server_received_utc).ToUniversalTime()
+            $serverSendUtc = [DateTimeOffset]::Parse([string]$clock.server_sent_utc).ToUniversalTime()
+            $roundTripMs = ($monoEnd - $monoStart) * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency
+            $serverProcessingMs = ($serverSendUtc.UtcDateTime.Ticks - $serverReceiveUtc.UtcDateTime.Ticks) / [double][TimeSpan]::TicksPerMillisecond
+            $clientMidTicks = ($clientSendUtc.UtcDateTime.Ticks + $clientReceiveUtc.UtcDateTime.Ticks) / 2.0
+            $serverMidTicks = ($serverReceiveUtc.UtcDateTime.Ticks + $serverSendUtc.UtcDateTime.Ticks) / 2.0
+            $offsetMs = ($serverMidTicks - $clientMidTicks) / [double][TimeSpan]::TicksPerMillisecond
+            $uncertaintyMs = [math]::Max(0, ($roundTripMs - $serverProcessingMs) / 2.0)
+
+            $samples += [pscustomobject]@{
+                offset_ms_server_minus_client = $offsetMs
+                uncertainty_ms = $uncertaintyMs
+                round_trip_ms = $roundTripMs
+                server_processing_ms = $serverProcessingMs
+                client_send_utc = $clientSendUtc.ToString("o")
+                client_receive_utc = $clientReceiveUtc.ToString("o")
+                server_received_utc = $serverReceiveUtc.ToString("o")
+                server_sent_utc = $serverSendUtc.ToString("o")
+            }
+        } catch {
+            # Keep successful probes; a failed sample does not invalidate the set.
+        }
+    }
+
+    if ($samples.Count -eq 0) {
+        return [ordered]@{
+            available = $false
+            source = "authenticated_api_four_timestamp_exchange"
+            reason = "all_clock_probes_failed"
+            measured_at_utc = [DateTimeOffset]::UtcNow.ToString("o")
+        }
+    }
+
+    $best = $samples | Sort-Object uncertainty_ms, round_trip_ms | Select-Object -First 1
+    return [ordered]@{
+        available = $true
+        source = "authenticated_api_four_timestamp_exchange"
+        method = "server_client_midpoint_with_server_processing_subtracted_from_rtt"
+        offset_ms_server_minus_client = [math]::Round($best.offset_ms_server_minus_client, 3)
+        uncertainty_ms = [math]::Round($best.uncertainty_ms, 3)
+        round_trip_ms = [math]::Round($best.round_trip_ms, 3)
+        server_processing_ms = [math]::Round($best.server_processing_ms, 3)
+        successful_samples = $samples.Count
+        attempted_samples = 5
+        measured_at_utc = [DateTimeOffset]::UtcNow.ToString("o")
+        best_sample = $best
+        limitation = "Uncertainty is a conservative upper bound based on residual round-trip time, assuming non-negative network transit times; path asymmetry is not measured."
+    }
+}
+
 $PingHost = $ParsedServer.DnsSafeHost
+$ClockSync = Get-ClockSync
+$LastClockSyncMonoMs = [System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency
 $StartupTests = Get-ActiveNetworkTests $PingHost $PairResult "baseline_before_experiment"
 
 Write-Host "Paired with the participant experiment session."
@@ -321,7 +386,7 @@ Write-Host ("Baseline active tests: " + ($StartupTests | ConvertTo-Json -Depth 8
 Write-Host "Sampling adapter statistics every $IntervalSeconds seconds and running five-packet ICMP bursts every 30 seconds. Press Ctrl+C to stop."
 
 $SampleCount = 0
-$LastPingAt = [DateTimeOffset]::UtcNow
+$LastPingAtMonoMs = [System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency
 $LatestPing = $StartupTests.icmp_burst
 $FinalTests = $null
 $FinalTestsCompleted = $false
@@ -329,26 +394,35 @@ $FinalTestsUploaded = $false
 
 while ([DateTime]::UtcNow -lt $ExpiresAt) {
     $now = [DateTimeOffset]::UtcNow
+    $nowMonoMs = [System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency
     $remainingSeconds = ($ExpiresAt - [DateTime]::UtcNow).TotalSeconds
-    if ($null -eq $LatestPing -or ($now - $LastPingAt).TotalSeconds -ge 30) {
+    if ($null -eq $LatestPing -or (($nowMonoMs - $LastPingAtMonoMs) / 1000.0) -ge 30) {
         $LatestPing = Get-IcmpBurstMeasurement $PingHost 5
-        $LastPingAt = $now
+        $LastPingAtMonoMs = [System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency
     }
     if (-not $FinalTestsCompleted -and $remainingSeconds -le 60 -and $remainingSeconds -gt 12) {
         $FinalTests = Get-ActiveNetworkTests $PingHost $PairResult "near_end_after_experiment"
         $LatestPing = $FinalTests.icmp_burst
-        $LastPingAt = [DateTimeOffset]::UtcNow
+        $LastPingAtMonoMs = [System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency
         $FinalTestsCompleted = $true
     }
 
+    if (($nowMonoMs - $LastClockSyncMonoMs) / 1000.0 -ge 60) {
+        $ClockSync = Get-ClockSync
+        $LastClockSyncMonoMs = [System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency
+    }
+    $now = [DateTimeOffset]::UtcNow
+    $nowMonoMs = [System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency
     $Sample = [ordered]@{
-        agent_version = "1.1.0"
+        agent_version = "1.2.0"
         operating_system = [System.Environment]::OSVersion.VersionString
         sampled_at = $now.ToString("o")
+        client_monotonic_ms = [math]::Round($nowMonoMs, 3)
+        clock_sync = $ClockSync
         sample_interval_seconds = $IntervalSeconds
         interface = (Get-InterfaceSnapshot)
         icmp_burst = $LatestPing
-        icmp_burst_age_seconds = [math]::Round(($now - $LastPingAt).TotalSeconds, 2)
+        icmp_burst_age_seconds = [math]::Round((($nowMonoMs - $LastPingAtMonoMs) / 1000.0), 2)
     }
     if ($SampleCount -eq 0) { $Sample.active_tests = $StartupTests }
     if ($FinalTestsCompleted -and $null -ne $FinalTests -and -not $FinalTestsUploaded) { $Sample.active_tests_near_end = $FinalTests }
@@ -362,8 +436,8 @@ while ([DateTime]::UtcNow -lt $ExpiresAt) {
         $Primary = $Sample.interface.primary_interface
         $Name = if ($Primary) { $Primary.name } else { "adapter unknown" }
         $Type = if ($Primary) { $Primary.interface_type } else { "unknown" }
-        $Speed = if ($Primary -and $null -ne $Primary.link_speed_mbps) { $Primary.link_speed_mbps } else { "—" }
-        $Signal = if ($Sample.interface.wifi -and $null -ne $Sample.interface.wifi.signal_percent) { $Sample.interface.wifi.signal_percent } else { "—" }
+        $Speed = if ($Primary -and $null -ne $Primary.link_speed_mbps) { $Primary.link_speed_mbps } else { "N/A" }
+        $Signal = if ($Sample.interface.wifi -and $null -ne $Sample.interface.wifi.signal_percent) { $Sample.interface.wifi.signal_percent } else { "N/A" }
         Write-Host "Samples $SampleCount | $Name | $Type | link $Speed Mbps | Wi-Fi signal $Signal%"
     } catch {
         $status = $null

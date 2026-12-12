@@ -288,6 +288,8 @@ app.add_middleware(CORSMiddleware, allow_origins=settings.allowed_origins,
 async def request_context(request: Request, call_next):
     trace = request.headers.get("X-Trace-ID") or f"trc_{uuid.uuid4().hex}"
     request.state.trace_id = trace
+    request.state.clock_request_received_at = datetime.now(timezone.utc)
+    request.state.clock_request_received_monotonic_ns = time.perf_counter_ns()
     started=time.perf_counter()
     try:
         response=await call_next(request)
@@ -1137,8 +1139,55 @@ async def participant_network_agent_clock(request: Request, db: AsyncSession = D
         raise HTTPException(403, "Current study consent is required")
     if session.status != "active" or _aware_utc(session.expires_at) <= utcnow():
         raise HTTPException(410, "The experiment session has expired")
-    server_time = datetime.now(timezone.utc)
-    return {"server_utc": server_time.isoformat(), "clock_source": "api_host_utc", "time_scale": "UTC"}
+    server_received_at = request.state.clock_request_received_at
+    server_received_monotonic_ns = request.state.clock_request_received_monotonic_ns
+    server_sent_at = datetime.now(timezone.utc)
+    server_processing_ms = (
+        time.perf_counter_ns() - server_received_monotonic_ns
+    ) / 1_000_000.0
+    return {
+        "server_utc": server_sent_at.isoformat(),
+        "server_received_utc": server_received_at.isoformat(),
+        "server_sent_utc": server_sent_at.isoformat(),
+        "server_received_epoch_ms": server_received_at.timestamp() * 1000.0,
+        "server_sent_epoch_ms": server_sent_at.timestamp() * 1000.0,
+        "server_processing_ms": server_processing_ms,
+        "clock_source": "api_host_utc",
+        "time_scale": "UTC",
+    }
+
+
+@app.get("/api/participant/clock")
+async def participant_browser_clock(
+    request: Request,
+    trace_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    # Return API-host UTC timestamps for browser/client clock-offset estimation.
+    if user.role != "participant" or not user.active:
+        raise HTTPException(403, "Active participant authentication is required")
+    if not user.consent_at or user.consent_version != settings.consent_version:
+        raise HTTPException(403, "Current study consent is required")
+    trace = await db.get(Trace, trace_id)
+    if not trace or trace.participant_id != user.id:
+        raise HTTPException(404, "Trace not found")
+
+    server_received_at = request.state.clock_request_received_at
+    server_received_monotonic_ns = request.state.clock_request_received_monotonic_ns
+    server_sent_at = datetime.now(timezone.utc)
+    server_processing_ms = (
+        time.perf_counter_ns() - server_received_monotonic_ns
+    ) / 1_000_000.0
+    return {
+        "server_received_utc": server_received_at.isoformat(),
+        "server_sent_utc": server_sent_at.isoformat(),
+        "server_received_epoch_ms": server_received_at.timestamp() * 1000.0,
+        "server_sent_epoch_ms": server_sent_at.timestamp() * 1000.0,
+        "server_processing_ms": server_processing_ms,
+        "clock_source": "api_host_utc",
+        "time_scale": "UTC",
+    }
 
 
 @app.post("/api/participant/network-agent/context")
@@ -1762,8 +1811,105 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                     (assignment.condition or {}).get("network_profile", {}) or {})
             except (TypeError, json.JSONDecodeError):
                 active_profile = (assignment.condition or {}).get("network_profile", {}) or {}
-            word_delay_ms = int(active_profile.get("word_delay_ms", 0) or 0)
-            yield f"event: metadata\ndata: {json.dumps({'request_id':request_id,'trace_id':trace.id,'provider':provider,'model':model,'model_arm':arm,'word_delay_ms':word_delay_ms,'network_profile':active_profile,'gateway_network_apply':(body.client_metadata or {}).get('network_preparation'),'llm_config':llm_config,'llm_config_source':llm_config_source})}\n\n"
+            word_delay_ms = max(35, int(active_profile.get("word_delay_ms", 0) or 0))
+            active_profile = {**active_profile, "word_delay_ms": word_delay_ms}
+            # A fresh deterministic degradation schedule starts for every AI response.
+            # latency_ms is applied independently to WAN egress and IFB ingress, so it
+            # represents the configured one-way delay in each direction.
+            dynamic_profile_steps = (
+                {"after_seconds": 0,  "name": "auto-degradation-1", "latency_ms": 30,  "jitter_ms": 8,   "loss_pct": 0.2, "bandwidth_mbps": 10.0, "word_delay_ms": 35},
+                {"after_seconds": 3,  "name": "auto-degradation-2", "latency_ms": 100, "jitter_ms": 25,  "loss_pct": 0.8, "bandwidth_mbps": 5.0,  "word_delay_ms": 90},
+                {"after_seconds": 6,  "name": "auto-degradation-3", "latency_ms": 220, "jitter_ms": 55,  "loss_pct": 1.8, "bandwidth_mbps": 2.0,  "word_delay_ms": 160},
+                {"after_seconds": 9,  "name": "auto-degradation-4", "latency_ms": 380, "jitter_ms": 95,  "loss_pct": 3.5, "bandwidth_mbps": 1.0,  "word_delay_ms": 260},
+                {"after_seconds": 12, "name": "auto-degradation-5", "latency_ms": 550, "jitter_ms": 140, "loss_pct": 5.0, "bandwidth_mbps": 0.5, "word_delay_ms": 380},
+            )
+            dynamic_profile_started = time.perf_counter()
+            dynamic_profile_index = -1
+            dynamic_profiles_enabled = await gateway_is_ready()
+            dynamic_profile_error = None
+
+            async def apply_due_dynamic_profile():
+                nonlocal active_profile, word_delay_ms, dynamic_profile_index, dynamic_profile_error
+                if not dynamic_profiles_enabled or dynamic_profile_error:
+                    return None
+                elapsed_seconds = time.perf_counter() - dynamic_profile_started
+                due_index = max(
+                    (index for index, step in enumerate(dynamic_profile_steps)
+                     if elapsed_seconds >= step["after_seconds"]),
+                    default=-1,
+                )
+                if due_index <= dynamic_profile_index:
+                    return None
+                step = dynamic_profile_steps[due_index]
+                gateway_config = {key: step[key] for key in
+                                  ("latency_ms", "jitter_ms", "loss_pct", "bandwidth_mbps")}
+                try:
+                    acknowledgement = await apply_gateway_profile(gateway_config)
+                    verification = (acknowledgement.get("profile_verification") or {}) if isinstance(acknowledgement, dict) else {}
+                    if not isinstance(acknowledgement, dict) or not acknowledgement.get("applied") or not verification.get("verified"):
+                        raise RuntimeError("DYNAMIC_GATEWAY_PROFILE_NOT_VERIFIED")
+
+                    active_profile = {
+                        **active_profile,
+                        **gateway_config,
+                        "name": step["name"],
+                        "word_delay_ms": step["word_delay_ms"],
+                        "one_way_delay_ms": step["latency_ms"],
+                        "dynamic_profile": True,
+                        "dynamic_stage": due_index + 1,
+                    }
+                    word_delay_ms = int(step["word_delay_ms"])
+                    await redis_client.set(f"qoe:active_profile:{trace.id}", json.dumps(active_profile), ex=3600)
+                    qdisc_snapshot = acknowledgement.get("qdisc_counters")
+                    if due_index == 0 and qdisc_snapshot:
+                        await redis_client.set(f"qoe:qdisc_start:{trace.id}", json.dumps(qdisc_snapshot), ex=3600)
+
+                    async with SessionLocal() as session:
+                        await record_event(session, trace.id, "network_profile_changed", {
+                            "automatic": True,
+                            "stage": due_index + 1,
+                            "elapsed_seconds": round(elapsed_seconds, 3),
+                            "profile": active_profile,
+                            "gateway_profile_verified": True,
+                            "profile_verification": verification,
+                            "gateway_ack": acknowledgement,
+                            "word_delay_semantics": "client-side word presentation pacing; not packet-level inter-arrival measurement",
+                        }, request_id, user.id)
+                        await session.commit()
+                    dynamic_profile_index = due_index
+                    if due_index == 0:
+                        return None
+                    return f"event: network_profile_update\ndata: {json.dumps({'stage': due_index + 1, 'elapsed_seconds': round(elapsed_seconds, 3), 'profile': active_profile, 'gateway_profile_verified': True})}\n\n"
+                except Exception as exc:
+                    dynamic_profile_error = type(exc).__name__
+                    async with SessionLocal() as session:
+                        await record_event(session, trace.id, "network_profile_change_failed", {
+                            "automatic": True,
+                            "stage": due_index + 1,
+                            "elapsed_seconds": round(elapsed_seconds, 3),
+                            "requested_profile": step,
+                            "error_type": dynamic_profile_error,
+                            "last_applied_profile": active_profile,
+                        }, request_id, user.id)
+                        await session.commit()
+                    return f"event: network_profile_error\ndata: {json.dumps({'stage': due_index + 1, 'error': 'Network profile change could not be verified; the last verified profile remains active.'})}\n\n"
+
+            initial_dynamic_profile_event = None
+            if dynamic_profiles_enabled:
+                initial_dynamic_profile_event = await apply_due_dynamic_profile()
+            else:
+                async with SessionLocal() as session:
+                    await record_event(session, trace.id, "dynamic_network_profile_unavailable", {
+                        "automatic": True,
+                        "reason": "full_duplex_gateway_not_ready",
+                        "note": "No automatic network impairment was applied; baseline or the previously prepared profile remains active.",
+                    }, request_id, user.id)
+                    await session.commit()
+            yield f"event: metadata\ndata: {json.dumps({'request_id':request_id,'trace_id':trace.id,'provider':provider,'model':model,'model_arm':arm,'word_delay_ms':word_delay_ms,'network_profile':active_profile,'dynamic_network_enabled':dynamic_profiles_enabled,'gateway_network_apply':(body.client_metadata or {}).get('network_preparation'),'llm_config':llm_config,'llm_config_source':llm_config_source})}\n\n"
+            if initial_dynamic_profile_event:
+                yield initial_dynamic_profile_event
+            if not dynamic_profiles_enabled:
+                yield f"event: network_profile_unavailable\ndata: {json.dumps({'reason': 'Full-duplex gateway is not ready; automatic physical network impairment is unavailable.'})}\n\n"
 
             queue_start = time.perf_counter()
             async with ACTIVE:
@@ -1859,6 +2005,8 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                         actual_provider = candidate["provider"]
                         actual_model = candidate["model"]
                         candidate_started = time.perf_counter()
+                        if dynamic_profile_index == 0:
+                            dynamic_profile_started = candidate_started
                         candidate_first = None
                         provider_http_diagnostic = None
                         provider_stream_diagnostic = {
@@ -1953,13 +2101,18 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                                 last_heartbeat_at = candidate_started
                                 try:
                                     while True:
-                                        ready, _ = await asyncio.wait({pending_read}, timeout=10)
+                                        ready, _ = await asyncio.wait({pending_read}, timeout=1.0)
                                         if not ready:
+                                            profile_update_event = await apply_due_dynamic_profile()
+                                            if profile_update_event:
+                                                yield profile_update_event
                                             elapsed_ms = (time.perf_counter() - candidate_started) * 1000
                                             if first is None and elapsed_ms >= 60000:
                                                 raise RuntimeError("PROVIDER_FIRST_TOKEN_TIMEOUT")
-                                            yield f"event: heartbeat\ndata: {json.dumps({'provider':actual_provider,'model':actual_model,'elapsed_ms':round(elapsed_ms,2),'waiting_for_first_output':first is None})}\n\n"
-                                            last_heartbeat_at = time.perf_counter()
+                                            heartbeat_now = time.perf_counter()
+                                            if heartbeat_now - last_heartbeat_at >= 10:
+                                                yield f"event: heartbeat\ndata: {json.dumps({'provider':actual_provider,'model':actual_model,'elapsed_ms':round(elapsed_ms,2),'waiting_for_first_output':first is None})}\n\n"
+                                                last_heartbeat_at = heartbeat_now
                                             continue
                                         try:
                                             line = pending_read.result()
@@ -1967,6 +2120,9 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                                             pending_read = None
                                             break
                                         pending_read = None
+                                        profile_update_event = await apply_due_dynamic_profile()
+                                        if profile_update_event:
+                                            yield profile_update_event
                                         if first is None and (time.perf_counter() - candidate_started) >= 60:
                                             raise RuntimeError("PROVIDER_FIRST_TOKEN_TIMEOUT")
 
@@ -3128,6 +3284,46 @@ async def export_study_workbook(
                    participant_codes.get(event.participant_id, "UNKNOWN"), event.event_type,
                    event.occurred_at.isoformat() if event.occurred_at else None,
                    event.client_monotonic_ms, json.dumps(event.payload or {}, ensure_ascii=False)])
+    # CLOCK_SYNC_EXPORT_SHEET_V2
+    clock_events = [event for event in events if event.event_type == "participant_clock_sync"]
+    clock_sheet = wb.create_sheet("Clock Synchronization")
+    clock_sheet.append([
+        "event_id", "trace_id", "participant_code", "event_occurred_at_utc",
+        "client_monotonic_ms", "offset_ms_server_minus_client", "uncertainty_ms",
+        "round_trip_ms", "server_processing_ms", "client_send_epoch_ms",
+        "client_receive_epoch_ms", "server_received_epoch_ms", "server_sent_epoch_ms",
+        "client_send_utc", "client_receive_utc", "server_received_utc",
+        "server_sent_utc", "successful_samples", "attempted_samples",
+        "clock_source", "time_scale", "client_time_origin_epoch_ms",
+        "client_wall_clock_utc", "payload_json"
+    ])
+    for event in clock_events:
+        payload = event.payload or {}
+        clock_sheet.append([
+            event.id, event.trace_id,
+            participant_codes.get(event.participant_id, "UNKNOWN"),
+            event.occurred_at.isoformat() if event.occurred_at else None,
+            event.client_monotonic_ms,
+            payload.get("offset_ms_server_minus_client"),
+            payload.get("uncertainty_ms"),
+            payload.get("round_trip_ms"),
+            payload.get("server_processing_ms"),
+            payload.get("client_send_epoch_ms"),
+            payload.get("client_receive_epoch_ms"),
+            payload.get("server_received_epoch_ms"),
+            payload.get("server_sent_epoch_ms"),
+            payload.get("client_send_utc"),
+            payload.get("client_receive_utc"),
+            payload.get("server_received_utc"),
+            payload.get("server_sent_utc"),
+            payload.get("successful_samples"),
+            payload.get("attempted_samples"),
+            payload.get("source"),
+            payload.get("time_scale"),
+            payload.get("client_time_origin_epoch_ms"),
+            payload.get("client_wall_clock_utc"),
+            json.dumps(payload, ensure_ascii=False, default=str)
+        ])
     qws = wb.create_sheet("Questionnaires")
     qws.append(["questionnaire_id", "trace_id", "participant_code", "instrument", "answers_json", "score", "submitted_at"])
     for q in questionnaires:
@@ -3213,9 +3409,10 @@ async def export_study_workbook(
         ("Identity/context","experiment_id / session_id / task_id / request_id / trace_id / condition_id","ID","Platform DB","Where linked","Join keys; retain exact provenance"),
         ("Identity/context","condition_applied / condition_verified","boolean","Gateway acknowledgement and verification event","Only when gateway responds","Configured condition is not proof of applied condition"),
         ("Clock","sampled_at_utc / received_at_utc","UTC timestamp","Windows agent / API host","Always for accepted samples","Keep source timestamps distinct"),
-        ("Clock","client_monotonic_ms","ms","Windows Stopwatch","When agent supports monotonic clock","Use for within-agent intervals; not comparable across machines"),
-        ("Clock","offset_ms_server_minus_client","ms","Authenticated API clock exchange","Only when clock exchange succeeds","Server UTC minus client midpoint estimate"),
-        ("Clock","uncertainty_ms","ms","Authenticated API clock exchange","Only when clock exchange succeeds","At least half the measured round-trip time; not a precision guarantee"),
+        ("Clock","participant_network_samples.client_monotonic_ms","ms","Windows Stopwatch","When a Windows agent sample exists","Use for within-agent intervals; not comparable across machines"),
+        ("Clock","events.client_monotonic_ms","ms","Browser performance.now()","When a browser event exists","Use for within-page intervals; not comparable across machines"),
+        ("Clock","clock_sync.offset_ms_server_minus_client","ms","Authenticated API four-timestamp exchange","When a clock exchange succeeds","Server UTC minus the client midpoint estimate; network asymmetry may remain"),
+        ("Clock","clock_sync.uncertainty_ms","ms","Authenticated API four-timestamp exchange","When a clock exchange succeeds","Half the residual round-trip after server processing; conservative upper bound if network transit times are non-negative; path asymmetry remains unknown"),
         ("Network latency","ICMP RTT mean/min/max/stddev","ms","Windows Test-Connection","When ICMP replies exist","ICMP path metric; firewall filtering can appear as loss"),
         ("Network latency","HTTPS RTT","ms","Browser health endpoint probe","When probe succeeds","Application endpoint RTT, not pure network RTT"),
         ("Network jitter","UDP jitter / packet loss","ms / %","iperf3 UDP test","Only with reachable dedicated iperf3 server","Do not substitute ICMP RTT variation"),
@@ -3241,10 +3438,11 @@ async def export_study_workbook(
     manifest.append(["trace_rows", len(traces)])
     manifest.append(["request_rows", len(requests)])
     manifest.append(["event_rows", len(events)])
+    manifest.append(["clock_synchronization_event_rows", len(clock_events)])
     manifest.append(["questionnaire_rows", len(questionnaires)])
     manifest.append(["iperf3_network_measurement_rows", len(network_events)])
     manifest.append(["participant_network_sample_rows", len(participant_sample_rows)])
-    manifest.append(["clock_synchronization", "Authenticated API UTC exchange estimates client/server offset and uncertainty. Use monotonic clocks for within-machine durations; one-way delay remains unavailable unless endpoint clock uncertainty meets a predeclared threshold."])
+    manifest.append(["clock_synchronization", "Browser and Windows-agent clocks are compared with authenticated API UTC four-timestamp exchanges. Monotonic clocks are used for within-machine durations. Half the residual round-trip time is treated as a conservative upper bound on offset error under non-negative network transit times; path asymmetry is not measured, so one-way delay is not directly established."])
     manifest.append(["iperf3_probe_scope", "Global idle-baseline probes; skipped during active participant streams. Request-specific qdisc deltas and applied network profiles are in Requests and Event Ledger sheets."])
     manifest.append(["network_analytics_session_started_at", network_session_started_at.isoformat() if network_session_started_at else "all retained probe samples"])
     manifest.append(["experiment_instruction_chunks", instruction_chunk_count])

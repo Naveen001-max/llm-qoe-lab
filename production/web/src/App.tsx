@@ -65,8 +65,66 @@ export default function App(){
  useEffect(()=>{if(user?.role==="admin"&&experimentId){localStorage.setItem("qoe_selected_experiment_id",experimentId);loadExperimentTasks(experimentId)}},[user,experimentId]);
  useEffect(()=>{if(user?.role==="participant"&&(!user.consent_at||user.consent_version!==consentInfo?.version)){api("/protocol/consent").then(async r=>setConsentInfo(await r.json())).catch((e:any)=>setError(e.message))}},[user]);
   useEffect(()=>{if(user?.role!=="participant"||!trace)return;let active=true;let timer:number|undefined;let sampleCount=0;const sample=async()=>{const started=performance.now();try{const response=await fetch("/health/live",{cache:"no-store",credentials:"include"});if(!response.ok)throw new Error("probe failed");const rtt=Number((performance.now()-started).toFixed(2));const connection=(navigator as any).connection;if(active){setRttHistory(xs=>[...xs.slice(-29),{at:Date.now(),rtt_ms:rtt}]);logEvent(trace,"https_rtt_probe",{rtt_ms:rtt,probe_target:"same-origin health endpoint",browser_rtt_ms:connection?.rtt??null,browser_downlink_mbps:connection?.downlink??null,effective_type:connection?.effectiveType??null});}sampleCount++;if(sampleCount%3===0){const probeStarted=performance.now();const probe=await fetch(`/health/network-probe?bytes=131072&ts=${Date.now()}`,{cache:"no-store",credentials:"include"});if(!probe.ok)throw new Error("goodput probe failed");const payload=await probe.arrayBuffer();const duration=Math.max(1,performance.now()-probeStarted);const goodput=Number((payload.byteLength*8/(duration*1000)).toFixed(3));if(active)await logEvent(trace,"http_goodput_probe",{bytes_received:payload.byteLength,duration_ms:Number(duration.toFixed(2)),measured_http_goodput_mbps:goodput,measurement:"application-layer same-origin HTTP download; not link capacity",browser_downlink_mbps:connection?.downlink??null});}}catch{} };sample();timer=window.setInterval(sample,10000);return()=>{active=false;if(timer!==undefined)window.clearInterval(timer)}},[user,trace]);
- useEffect(()=>{
-  if(!experimentSession?.expires_at){setExperimentRemainingSeconds(null);return}
+  /* BROWSER CLOCK SYNC IMPLEMENTATION */
+  useEffect(()=>{
+   if(user?.role!=="participant"||!trace||!user.consent_at)return;
+   let active=true;
+   let timer:number|undefined;
+   let inFlight=false;
+   const syncBrowserClock=async()=>{
+    if(inFlight||!active)return;
+    inFlight=true;
+    try{
+     const samples:any[]=[];
+     for(let i=0;i<5&&active;i++){
+      try{
+       const clientSendMonotonicMs=performance.now();
+       const clientSendEpochMs=performance.timeOrigin+clientSendMonotonicMs;
+       const response=await api(`/participant/clock?trace_id=${encodeURIComponent(trace)}`);
+       const server=await response.json();
+       const clientReceiveMonotonicMs=performance.now();
+       const clientReceiveEpochMs=performance.timeOrigin+clientReceiveMonotonicMs;
+       const serverReceiveEpochMs=Number(server.server_received_epoch_ms);
+       const serverSendEpochMs=Number(server.server_sent_epoch_ms);
+       if(!Number.isFinite(serverReceiveEpochMs)||!Number.isFinite(serverSendEpochMs))continue;
+       const roundTripMs=clientReceiveMonotonicMs-clientSendMonotonicMs;
+       const serverProcessingMs=Math.max(0,Number(server.server_processing_ms)||0);
+       const uncertaintyMs=Math.max(0,(roundTripMs-serverProcessingMs)/2);
+       const offsetMs=(serverReceiveEpochMs+serverSendEpochMs)/2-(clientSendEpochMs+clientReceiveEpochMs)/2;
+       samples.push({
+        offset_ms_server_minus_client:Number(offsetMs.toFixed(3)),
+        uncertainty_ms:Number(uncertaintyMs.toFixed(3)),
+        round_trip_ms:Number(roundTripMs.toFixed(3)),
+        server_processing_ms:Number(serverProcessingMs.toFixed(3)),
+        client_send_epoch_ms:clientSendEpochMs,
+        client_receive_epoch_ms:clientReceiveEpochMs,
+        server_received_epoch_ms:serverReceiveEpochMs,
+        server_sent_epoch_ms:serverSendEpochMs,
+        client_send_utc:new Date(clientSendEpochMs).toISOString(),
+        client_receive_utc:new Date(clientReceiveEpochMs).toISOString(),
+        source:"authenticated_api_four_timestamp_exchange"
+       });
+      }catch{
+       // Keep successful probes; one failed sample does not invalidate the set.
+      }
+     }
+     if(!active)return;
+     if(samples.length){
+      samples.sort((a,b)=>a.uncertainty_ms-b.uncertainty_ms||a.round_trip_ms-b.round_trip_ms);
+      await logEvent(trace,"participant_clock_sync",{...samples[0],successful_samples:samples.length,attempted_samples:5,client_time_origin_epoch_ms:performance.timeOrigin});
+     }else{
+      await logEvent(trace,"participant_clock_sync_unavailable",{reason:"all_authenticated_clock_probes_failed",attempted_samples:5});
+     }
+    }finally{
+     inFlight=false;
+    }
+   };
+   void syncBrowserClock();
+   timer=window.setInterval(syncBrowserClock,60000);
+   return()=>{active=false;if(timer!==undefined)window.clearInterval(timer)};
+  },[user,trace]);
+  useEffect(()=>{
+   if(!experimentSession?.expires_at){setExperimentRemainingSeconds(null);return}
   const update=()=>setExperimentRemainingSeconds(Math.max(0,Math.ceil((Date.parse(experimentSession.expires_at)-Date.now())/1000)));
   update();
   const timer=window.setInterval(update,1000);
@@ -157,7 +215,7 @@ export default function App(){
   }
  }
 
- async function logEvent(trace_id:string,event_type:string,payload:any={},request_id?:string|null){try{await api("/participant/events",{method:"POST",body:JSON.stringify({trace_id,request_id:request_id||null,event_type,payload,client_monotonic_ms:performance.now()})});setEventCount(x=>x+1);return true}catch(e:any){setError(`Telemetry event "${event_type}" was not saved: ${e.message}`);return false}}
+ async function logEvent(trace_id:string,event_type:string,payload:any={},request_id?:string|null){try{const clientMonotonicMs=performance.now();const clientWallClockUtc=new Date(performance.timeOrigin+clientMonotonicMs).toISOString();await api("/participant/events",{method:"POST",body:JSON.stringify({trace_id,request_id:request_id||null,event_type,payload:{...payload,client_wall_clock_utc:clientWallClockUtc,client_time_origin_epoch_ms:performance.timeOrigin},client_monotonic_ms:clientMonotonicMs})});setEventCount(x=>x+1);return true}catch(e:any){setError(`Telemetry event "${event_type}" was not saved: ${e.message}`);return false}}
  async function sendPrompt(e?:React.FormEvent, stagedRequest?:{assignment:Assignment;traceId:string;action:string;text:string}){
   if(sendInFlightRef.current){if(e)e.preventDefault();return;}
   if(e){e.preventDefault();if(!startConfirmed)return;}
@@ -177,7 +235,7 @@ export default function App(){
   let firstRenderResolve:((value:number)=>void)|null=null;let receivedText="";
   const chunkTimes:number[]=[];const wordArrivalTimes:number[]=[];let serverMetrics:any=null;let networkPreparation:any=null;
   let pacedBuffer="";let displayChain:Promise<void>=Promise.resolve();
-  let wordDelay=Number(activeAssignment.network_profile?.word_delay_ms||0);let streamRequestId:string|null=null;
+  let wordDelay=Number(activeAssignment.network_profile?.word_delay_ms||0);let streamRequestId:string|null=null;let stagedPendingQoe:any=null;
   const appendDisplay=(value:string)=>{if(wordDelay>0)wordArrivalTimes.push(performance.now());setAnswer(x=>x+value);setChatMessages(prev=>{if(!prev.length)return [{role:"assistant",content:value}];const next=[...prev];const last=next[next.length-1];if(last.role==="assistant")next[next.length-1]={...last,content:last.content+value};else next.push({role:"assistant",content:value});return next});if(firstRenderResolve){requestAnimationFrame(()=>{firstRenderResolve?.(performance.now());firstRenderResolve=null})}};
   const enqueuePaced=(value:string,final=false)=>{pacedBuffer+=value;const matches=pacedBuffer.match(/\S+\s+/g)||[];let consumed=matches.join("");if(final&&pacedBuffer.slice(consumed.length))consumed+=pacedBuffer.slice(consumed.length);pacedBuffer=pacedBuffer.slice(consumed.length);const tokens=final&&consumed?consumed.match(/\S+\s*|\s+/g)||[consumed]:matches;for(const token of tokens){displayChain=displayChain.then(()=>new Promise<void>(resolve=>window.setTimeout(()=>{appendDisplay(token);resolve()},wordDelay)))}};
   let prepared=false;
@@ -235,6 +293,13 @@ export default function App(){
        if(event==="heartbeat"){const seconds=Math.max(1,Math.round(Number(d.elapsed_ms||0)/1000));setStreamStatus(`Waiting for ${d.provider||"model"} output · ${seconds}s`);return}
        if(event==="provider_retry"){const seconds=Math.ceil(Number(d.wait_seconds||0));setStreamStatus(`Provider limit/availability response · retrying same model in ${seconds}s`);return}
        if(event==="provider_fallback"){setStreamStatus(`Fallback active · ${d.to_provider||"provider"}${d.to_model?` / ${d.to_model}`:""}`);return}
+       if(event==="network_profile_update"){
+        const profile=d.profile||{};wordDelay=Number(profile.word_delay_ms??wordDelay);
+        serverMetrics={...(serverMetrics||{}),network_profile:profile,dynamic_network_enabled:true};
+        setStreamStatus(`Network degradation stage ${d.stage}/5 · ${profile.bandwidth_mbps} Mbps · ${profile.one_way_delay_ms??profile.latency_ms} ms one-way delay · ${profile.jitter_ms} ms jitter · ${profile.loss_pct}% loss · ${wordDelay} ms word presentation gap`);return;
+       }
+       if(event==="network_profile_error"){setStreamStatus(d.error||"Automatic network profile update failed");return}
+       if(event==="network_profile_unavailable"){setStreamStatus(d.reason||"Automatic physical network impairment unavailable");return}
        if(event==="delta"){const now=performance.now();if(firstChunkAt===null){firstChunkAt=now;firstRenderPromise=new Promise(resolve=>{firstRenderResolve=resolve});setStreamStatus("Streaming response…")}chunkTimes.push(now);receivedText+=d.text||"";if(wordDelay>0)enqueuePaced(d.text||"");else appendDisplay(d.text||"");return}
        if(event==="completed"){serverMetrics={...(serverMetrics||{}),...d};streamRequestId=d.request_id||streamRequestId;if(streamRequestId)void api("/participant/network-agent/context",{method:"POST",body:JSON.stringify({assignment_id:activeAssignment.assignment_id,trace_id:activeTrace,request_id:null})}).catch(()=>{});setStreamStatus(`Completed · ${d.provider||"LLM"}${d.model?` / ${d.model}`:""}`);return}
        if(event==="error")throw new Error(d.error_code||d.error||"The model stream failed");
@@ -249,7 +314,9 @@ export default function App(){
      if(!receivedText.trim())throw new Error("The inference service returned no response text. Check provider/model availability and the API logs.");
 
     const networkStreamFinished=performance.now();if(wordDelay>0){enqueuePaced("",true);await displayChain}
-    const streamFinished=performance.now();const firstRenderAt=firstRenderPromise?await firstRenderPromise:null;
+    const firstRenderAt=firstRenderPromise?await firstRenderPromise:null;
+    await new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())));
+    const streamFinished=performance.now();
     const gaps=chunkTimes.slice(1).map((v,i)=>v-chunkTimes[i]);const wordGaps=wordArrivalTimes.slice(1).map((v,i)=>v-wordArrivalTimes[i]);
     const metricSnapshot={ttft_ms:firstChunkAt===null?null:Number((firstChunkAt-chatStarted).toFixed(2)),network_stream_duration_ms:Number((networkStreamFinished-chatStarted).toFixed(2)),presentation_complete_ms:Number((streamFinished-chatStarted).toFixed(2)),word_pacing_ms:Number((streamFinished-networkStreamFinished).toFixed(2)),stream_event_count:chunkTimes.length,mean_inter_event_gap_ms:gaps.length?Number((gaps.reduce((a,b)=>a+b,0)/gaps.length).toFixed(2)):null,word_arrival_count:wordArrivalTimes.length,mean_word_arrival_gap_ms:wordGaps.length?Number((wordGaps.reduce((a,b)=>a+b,0)/wordGaps.length).toFixed(2)):null,response_chars:receivedText.length,actual_provider:serverMetrics?.provider??"—",actual_model:serverMetrics?.model??"—",provider_output_tokens:serverMetrics?.output_tokens??null,server_chunk_count:serverMetrics?.chunk_count??null,response_bytes:serverMetrics?.response_bytes??null,finish_reason:serverMetrics?.finish_reason??null,server_e2e_latency_ms:serverMetrics?.server_e2e_latency_ms??null,provider_ttft_ms:serverMetrics?.provider_ttft_ms??null,total_time_to_first_output_ms:serverMetrics?.total_time_to_first_output_ms??null,queue_time_ms:serverMetrics?.queue_time_ms??null,provider_attempt_duration_ms:serverMetrics?.provider_attempt_duration_ms??null,visible_stream_duration_ms:serverMetrics?.visible_stream_duration_ms??null,generation_duration_ms:serverMetrics?.generation_duration_ms??null,output_tokens_per_second:serverMetrics?.output_tokens_per_second??null,configured_word_delay_ms:wordDelay,llm_config:serverMetrics?.llm_config??null,llm_config_source:serverMetrics?.llm_config_source??null,provider_parameters_applied:serverMetrics?.provider_parameters_applied??null,network_profile:serverMetrics?.network_profile??null,gateway_network_apply:serverMetrics?.gateway_network_apply??networkPreparation};
     setLiveMetrics(metricSnapshot);setPrompt("");
@@ -257,16 +324,22 @@ export default function App(){
       const status=await api(`/participant/study-task/session?assignment_id=${encodeURIComponent(activeAssignment.assignment_id)}`);
       const state=await status.json();setStudyStage(state.active_stage??studyStage);
       setStudyAction(state.final_reflection_requested?"final_reflection":"continue");setPrompt("");
-      if(state.pending_qoe?.request_id){setPendingQoe(state.pending_qoe);setResponseQoeScore(null);setStreamStatus("QoE rating required before continuing");}
+      if(state.pending_qoe?.request_id){stagedPendingQoe=state.pending_qoe;setResponseQoeScore(null);}
     }
     if(wordArrivalTimes.length)await logEvent(activeTrace,"participant_word_arrival_summary",{configured_word_delay_ms:wordDelay,word_arrival_count:wordArrivalTimes.length,mean_word_arrival_gap_ms:metricSnapshot.mean_word_arrival_gap_ms,measured_word_arrival_gaps_ms:wordGaps},streamRequestId);
     await logEvent(activeTrace,"participant_submit",{prompt_chars:activePrompt.length,profile_prepare_ms:prepareMs,client_submit_monotonic_ms:clickStarted,client_stream_started_monotonic_ms:chatStarted,study_task_action:isStaged?action:null});
     await logEvent(activeTrace,"participant_rendering_summary",{profile_prepare_ms:prepareMs,client_chat_ttft_ms:firstChunkAt===null?null:firstChunkAt-chatStarted,client_first_render_frame_ms:firstRenderAt===null?null:firstRenderAt-chatStarted,client_click_to_first_chunk_ms:firstChunkAt===null?null:firstChunkAt-clickStarted,rendered_stream_event_count:chunkTimes.length,client_first_chunk_monotonic_ms:firstChunkAt,client_first_render_monotonic_ms:firstRenderAt,mean_inter_render_event_gap_ms:gaps.length?gaps.reduce((a,b)=>a+b,0)/gaps.length:null});
     await logEvent(activeTrace,"participant_stream_completed",{client_chat_e2e_ms:streamFinished-chatStarted,client_click_to_completion_ms:streamFinished-clickStarted,client_stream_completed_monotonic_ms:streamFinished,client_metrics:metricSnapshot,server_metrics:serverMetrics||{}},streamRequestId);
-    if(streamRequestId&&serverMetrics?.status==="completed"){
-      setPendingQoe({request_id:streamRequestId,response_text:receivedText});setResponseQoeScore(null);
+    const completedQoe=streamRequestId&&serverMetrics?.status==="completed"
+      ?{request_id:streamRequestId,response_text:receivedText}
+      :stagedPendingQoe;
+    if(completedQoe?.request_id){
+      setStreamStatus("Response complete · allowing 2 seconds to read before QoE rating");
+      const remainingQoeReadDelayMs=Math.max(0,2000-(performance.now()-streamFinished));
+      if(remainingQoeReadDelayMs>0)await new Promise<void>(resolve=>window.setTimeout(resolve,remainingQoeReadDelayMs));
+      setPendingQoe(completedQoe);setResponseQoeScore(null);
       setStreamStatus("AI response complete · submit its QoE score to continue");
-      await logEvent(activeTrace,"participant_response_ready_for_qoe",{response_chars:receivedText.length},streamRequestId);
+      await logEvent(activeTrace,"participant_response_ready_for_qoe",{response_chars:receivedText.length},completedQoe.request_id);
     }
   }catch(err:any){const message=err?.message||"The response could not be generated.";setStreamError(message);setStreamStatus("Response failed");setError(message);if(prepared)await logEvent(activeTrace,"participant_stream_failed",{error:message}).catch(()=>{})}
   finally{sendInFlightRef.current=false;setStreaming(false);loadAssignments()}
