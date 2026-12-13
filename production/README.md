@@ -26,6 +26,12 @@ The React admin Network Controls page displays live qdisc counters when the gate
 
 Use the dedicated two-NIC Ubuntu gateway described in [`gateway/README.md`](gateway/README.md). Do not install the privileged gateway on a shared campus or production network without explicit network-owner approval. WSL2 can run the application stack for development, but it is not a dependable physical Linux gateway for shaping the Windows Ethernet adapter. Real physical-path measurements require the external Ubuntu gateway and a separate participant computer whose traffic is verified to traverse it.
 
+## Two-physical-laptop experiment mode
+
+The native physical setup is documented in [`physical-two-laptop/README.md`](physical-two-laptop/README.md), with a two-page professor deployment note at [`physical-two-laptop/PROFESSOR_DEPLOYMENT_NOTE.md`](physical-two-laptop/PROFESSOR_DEPLOYMENT_NOTE.md). In this mode the admin laptop boots native Ubuntu and routes the participant Windows laptop from its physical Ethernet NIC to its physical Wi-Fi WAN NIC. NetEm is applied on the WAN with IFB ingress shaping. Docker/WSL2 interfaces are excluded.
+
+The participant-facing application/API must be hosted remotely for the participant's HTTPS/SSE traffic to traverse this gateway on its way to the cloud platform. Vercel can host the React frontend, but it does not host this persistent FastAPI service or the privileged gateway. The gateway controller must be reachable from the remote API only through a private authenticated tunnel. The physical-path acceptance test requires a participant route through the admin gateway, WAN packet-capture evidence, and live qdisc verification. Until all are demonstrated, mark the path unverified.
+
 ## Configure the production application
 
 ```bash
