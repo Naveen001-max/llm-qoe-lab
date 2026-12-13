@@ -1,5 +1,5 @@
-import asyncio, csv, hashlib, io, json, os, re
-from datetime import datetime, timezone
+﻿import asyncio, csv, hashlib, io, json, os, re
+from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import Response
 from sqlalchemy import select, func, delete
@@ -16,6 +16,77 @@ from redis.asyncio import Redis
 redis_client = Redis.from_url(settings.redis_url, decode_responses=True)
 
 router = APIRouter(prefix="/api/admin", tags=["admin-extended"])
+
+# RESEARCH_EXPORT_NETWORK_TRACEABILITY_CORRECTIONS_V1
+NETWORK_PROFILE_EVENT_TYPES = {
+    "network_profile_applied", "baseline_only_no_gateway", "network_profile_changed",
+    "network_profile_changed_during_stream", "network_profile_changed_during_task",
+    "network_profile_change_failed", "network_profile_verification_failed",
+    "network_profile_apply_failed", "network_profile_apply_rollback",
+    "network_profile_apply_rollback_failed",
+}
+
+def _network_profile_event_state(profile_events, fallback_config=None):
+    ordered = sorted(profile_events, key=lambda item: item.occurred_at.isoformat() if item.occurred_at else "")
+    def payload_of(item):
+        return (item.payload or {}) if item is not None else {}
+    def configured_from(payload):
+        for key in ("new_configured_profile", "configured_network_profile", "network_profile",
+                    "configured_profile", "requested_profile"):
+            value = payload.get(key)
+            if isinstance(value, dict) and value:
+                return value
+        if payload.get("event_type") == "network_profile_applied":
+            value = payload.get("profile")
+            if isinstance(value, dict) and value:
+                return value
+        return None
+    configured_event = next((item for item in reversed(ordered) if configured_from(payload_of(item))), None)
+    configured = configured_from(payload_of(configured_event)) if configured_event else None
+    if not configured:
+        configured = fallback_config if isinstance(fallback_config, dict) else {}
+    def ack_of(payload):
+        value = payload.get("gateway_ack") or payload.get("rollback_gateway_ack")
+        return value if isinstance(value, dict) else {}
+    ack_event = next((item for item in reversed(ordered) if ack_of(payload_of(item)) or
+                      "gateway_profile_applied" in payload_of(item) or "network_profile_applied" in payload_of(item)), None)
+    ack_payload = payload_of(ack_event)
+    latest_ack = ack_of(ack_payload)
+    def verification_of(payload):
+        value = payload.get("network_profile_verification") or payload.get("profile_verification") or ack_of(payload).get("profile_verification")
+        return value if isinstance(value, dict) else {}
+    verification_event = next((item for item in reversed(ordered) if verification_of(payload_of(item)) or
+                               "gateway_profile_verified" in payload_of(item)), None)
+    verification_payload = payload_of(verification_event)
+    latest_verification = verification_of(verification_payload)
+    applied_event = next((item for item in reversed(ordered) if ack_of(payload_of(item)).get("applied") is True or
+                          payload_of(item).get("gateway_profile_applied") is True or
+                          payload_of(item).get("network_profile_applied") is True), None)
+    applied_payload = payload_of(applied_event)
+    applied_ack = ack_of(applied_payload)
+    applied_profile = (applied_ack.get("profile") or applied_payload.get("applied_profile") or
+                       (applied_payload.get("profile") if applied_payload.get("event_type") == "network_profile_applied" else {}) or {})
+    gateway_applied = None if ack_event is None else ack_payload.get("gateway_profile_applied",
+        ack_payload.get("network_profile_applied", latest_ack.get("applied")))
+    gateway_verified = None if verification_event is None else verification_payload.get(
+        "gateway_profile_verified", latest_verification.get("verified"))
+    latest_event = ordered[-1] if ordered else None
+    latest_payload = payload_of(latest_event)
+    qdisc_source = next((item for item in reversed(ordered) if payload_of(item).get("qdisc_start_snapshot") or
+                         ack_of(payload_of(item)).get("qdisc_counters")), None)
+    qdisc_payload = payload_of(qdisc_source)
+    qdisc_snapshot = qdisc_payload.get("qdisc_start_snapshot") or ack_of(qdisc_payload).get("qdisc_counters")
+    previous = (payload_of(configured_event).get("previous_configured_profile") or
+                payload_of(configured_event).get("failed_configured_profile") or {}) if configured_event else {}
+    return {"configured_profile": configured, "configured_event": configured_event,
+        "latest_event": latest_event, "latest_event_payload": latest_payload,
+        "latest_ack_event": ack_event, "gateway_ack": latest_ack,
+        "gateway_profile_applied": gateway_applied, "latest_applied_event": applied_event,
+        "applied_profile": applied_profile, "latest_verification_event": verification_event,
+        "verification": latest_verification, "gateway_profile_verified": gateway_verified,
+        "previous_configured_profile": previous, "qdisc_start_snapshot": qdisc_snapshot}
+
+
 MAX_INSTRUCTION_BYTES = 10 * 1024 * 1024
 ALLOWED_FILES = {".txt", ".md", ".markdown", ".json", ".py", ".pdf", ".docx"}
 
@@ -54,7 +125,7 @@ async def register_experiment_file(name: str = Form(...), file: UploadFile = Fil
         db: AsyncSession = Depends(get_db), admin: User = Depends(admin_user)):
     clean_name = name.strip()
     if len(clean_name) < 3 or len(clean_name) > 240:
-        raise HTTPException(422, "Experiment name must contain 3–240 characters")
+        raise HTTPException(422, "Experiment name must contain 3â€“240 characters")
     filename, instruction_text, digest = await _read_instruction_file(file)
     exp = Experiment(name=clean_name, description=f"Registered from {filename}",
         instructions_prompt=instruction_text, instruction_filename=filename,
@@ -651,6 +722,14 @@ async def export_participant_network_csv(db: AsyncSession = Depends(get_db), adm
         .outerjoin(Task, Task.id == Assignment.task_id)
         .order_by(ParticipantNetworkSample.sampled_at)
     )
+    sample_rows = result.all()
+    sample_trace_ids = {sample.trace_id for sample, *_ in sample_rows if sample.trace_id}
+    sample_events = (await db.scalars(select(Event).where(
+        Event.trace_id.in_(sample_trace_ids), Event.event_type.in_(NETWORK_PROFILE_EVENT_TYPES)
+    ).order_by(Event.occurred_at))).all() if sample_trace_ids else []
+    sample_events_by_trace = {}
+    for _event in sample_events:
+        sample_events_by_trace.setdefault(_event.trace_id, []).append(_event)
     fields = [
         "sample_id", "participant_code", "experiment_id", "experiment_name",
         "assignment_id", "task_code", "trace_id", "request_id", "sampled_at_utc",
@@ -660,9 +739,15 @@ async def export_participant_network_csv(db: AsyncSession = Depends(get_db), adm
         "errors_out", "drops_in", "drops_out", "wifi_signal_percent", "wifi_channel",
         "wifi_frequency_band", "wifi_receive_rate_mbps", "wifi_transmit_rate_mbps",
         "configured_latency_ms", "configured_jitter_ms", "configured_packet_loss_pct",
-        "configured_bandwidth_mbps", "gateway_profile_applied", "gateway_profile_verified",
+        "configured_bandwidth_mbps", "configured_word_delay_ms", "configured_profile_name",
+        "configured_dynamic_profile", "configured_dynamic_stage", "configured_profile_json",
+        "gateway_profile_event_type", "gateway_profile_event_at_utc",
+        "gateway_profile_applied", "gateway_profile_verified",
         "applied_latency_ms", "applied_jitter_ms", "applied_packet_loss_pct",
         "applied_bandwidth_mbps", "gateway_profile_verification_json",
+        "gateway_ack_json", "applied_profile_json", "previous_configured_profile_json",
+        "network_mode", "applied_immediately", "will_apply_on_next_response",
+        "dynamic_stage", "elapsed_seconds", "automatic", "word_delay_semantics", "qdisc_start_snapshot_json",
         "icmp_target_host", "icmp_probes_sent", "icmp_probes_received", "icmp_rtt_mean_ms",
         "icmp_rtt_min_ms", "icmp_rtt_max_ms", "icmp_rtt_stddev_ms",
         "icmp_mean_abs_consecutive_rtt_delta_ms", "icmp_packet_loss_pct",
@@ -675,18 +760,26 @@ async def export_participant_network_csv(db: AsyncSession = Depends(get_db), adm
     output = StringIO()
     writer = csv.DictWriter(output, fieldnames=fields, extrasaction="ignore")
     writer.writeheader()
-    for sample, participant_code, experiment_name, task_code in result.all():
+    for sample, participant_code, experiment_name, task_code in sample_rows:
         payload = sample.payload or {}
         interface = payload.get("interface") or {}
         nic = interface.get("primary_interface") or {}
         wifi = interface.get("wifi") or {}
         icmp = payload.get("icmp_burst") or payload.get("icmp") or {}
         platform_context = payload.get("platform_context") or {}
-        configured = platform_context.get("configured_network_profile") or {}
-        profile_event = platform_context.get("gateway_profile_event_payload") or {}
-        gateway_ack = profile_event.get("gateway_ack") or {}
-        verification = gateway_ack.get("profile_verification") or profile_event.get("network_profile_verification") or {}
-        applied_profile = gateway_ack.get("profile") or {}
+        _sample_clock = payload.get("clock_sync") or {}
+        _sample_offset_ms = _sample_clock.get("offset_ms_server_minus_client")
+        _sample_server_time = (sample.sampled_at + timedelta(milliseconds=float(_sample_offset_ms))
+            if sample.sampled_at and _sample_offset_ms is not None else None)
+        _eligible_events = [e for e in sample_events_by_trace.get(sample.trace_id, [])
+            if e.occurred_at and _sample_server_time and e.occurred_at <= _sample_server_time]
+        _sample_state = _network_profile_event_state(_eligible_events,
+            fallback_config=platform_context.get("configured_network_profile") or {})
+        configured = _sample_state["configured_profile"] or (platform_context.get("configured_network_profile") or {})
+        profile_event = _sample_state["latest_event_payload"] or (platform_context.get("gateway_profile_event_payload") or {})
+        gateway_ack = _sample_state["gateway_ack"] or (profile_event.get("gateway_ack") or {})
+        verification = _sample_state["verification"] or gateway_ack.get("profile_verification") or profile_event.get("network_profile_verification") or {}
+        applied_profile = (_sample_state["applied_profile"] if _sample_state["latest_applied_event"] else (gateway_ack.get("profile") or {}) if gateway_ack.get("applied") is True else {})
         baseline_tests = (payload.get("active_tests") or {}).get("iperf3") or {}
         baseline_tcp_up = baseline_tests.get("tcp_upload") or baseline_tests.get("tcp") or {}
         baseline_tcp_down = baseline_tests.get("tcp_download") or {}
@@ -719,13 +812,33 @@ async def export_participant_network_csv(db: AsyncSession = Depends(get_db), adm
             "configured_jitter_ms": configured.get("jitter_ms"),
             "configured_packet_loss_pct": configured.get("loss_pct"),
             "configured_bandwidth_mbps": configured.get("bandwidth_mbps"),
-            "gateway_profile_applied": profile_event.get("gateway_profile_applied", profile_event.get("network_profile_applied", gateway_ack.get("applied"))),
-            "gateway_profile_verified": profile_event.get("gateway_profile_verified", verification.get("verified")),
+            "configured_word_delay_ms": configured.get("word_delay_ms"),
+            "configured_profile_name": configured.get("name"),
+            "configured_dynamic_profile": configured.get("dynamic_profile"),
+            "configured_dynamic_stage": configured.get("dynamic_stage"),
+            "configured_profile_json": json.dumps(configured, ensure_ascii=False, default=str) if configured else None,
+            "gateway_profile_event_type": (_sample_state["latest_event"].event_type if _sample_state["latest_event"] else platform_context.get("gateway_profile_event_type")),
+            "gateway_profile_event_at_utc": (_sample_state["latest_event"].occurred_at.isoformat() if _sample_state["latest_event"] and _sample_state["latest_event"].occurred_at else platform_context.get("gateway_profile_event_at")),
+            "gateway_profile_applied": _sample_state["gateway_profile_applied"] if _sample_state["latest_ack_event"] else profile_event.get("gateway_profile_applied", profile_event.get("network_profile_applied", gateway_ack.get("applied"))),
+            "gateway_profile_verified": _sample_state["gateway_profile_verified"] if _sample_state["latest_verification_event"] else profile_event.get("gateway_profile_verified", verification.get("verified")),
             "applied_latency_ms": applied_profile.get("latency_ms"),
             "applied_jitter_ms": applied_profile.get("jitter_ms"),
             "applied_packet_loss_pct": applied_profile.get("loss_pct"),
             "applied_bandwidth_mbps": applied_profile.get("bandwidth_mbps"),
             "gateway_profile_verification_json": json.dumps(verification, ensure_ascii=False, default=str),
+            "gateway_ack_json": json.dumps(gateway_ack, ensure_ascii=False, default=str) if gateway_ack else None,
+            "applied_profile_json": json.dumps(applied_profile, ensure_ascii=False, default=str) if applied_profile else None,
+            "previous_configured_profile_json": json.dumps(_sample_state["previous_configured_profile"], ensure_ascii=False, default=str)
+                if _sample_state["previous_configured_profile"] else None,
+            "network_mode": profile_event.get("network_mode"),
+            "applied_immediately": profile_event.get("applied_immediately"),
+            "will_apply_on_next_response": profile_event.get("will_apply_on_next_response"),
+            "dynamic_stage": profile_event.get("stage", configured.get("dynamic_stage")),
+            "elapsed_seconds": profile_event.get("elapsed_seconds"),
+            "automatic": profile_event.get("automatic"),
+            "word_delay_semantics": profile_event.get("word_delay_semantics"),
+            "qdisc_start_snapshot_json": json.dumps(_sample_state["qdisc_start_snapshot"] or profile_event.get("qdisc_start_snapshot") or gateway_ack.get("qdisc_counters"), ensure_ascii=False, default=str)
+                if (_sample_state["qdisc_start_snapshot"] or profile_event.get("qdisc_start_snapshot") or gateway_ack.get("qdisc_counters")) else None,
             "icmp_target_host": icmp.get("target_host"),
             "icmp_probes_sent": icmp.get("probes_sent"), "icmp_probes_received": icmp.get("probes_received"),
             "icmp_rtt_mean_ms": icmp.get("rtt_mean_ms", icmp.get("rtt_ms")),
@@ -857,9 +970,15 @@ async def export_participant_research_workbook(
         "response_chars", "qoe_score_1_to_5", "instrument", "answers_json",
         "payload_json", "source_record_json",
         "configured_latency_ms", "configured_jitter_ms", "configured_packet_loss_pct",
-        "configured_bandwidth_mbps", "gateway_profile_applied", "gateway_profile_verified",
+        "configured_bandwidth_mbps", "configured_word_delay_ms", "configured_profile_name",
+        "configured_dynamic_profile", "configured_dynamic_stage", "configured_profile_json",
+        "gateway_profile_event_type", "gateway_profile_event_at_utc",
+        "gateway_profile_applied", "gateway_profile_verified",
         "applied_latency_ms", "applied_jitter_ms", "applied_packet_loss_pct",
         "applied_bandwidth_mbps", "gateway_profile_verification_json", "gateway_qdisc_measurement_json",
+        "gateway_ack_json", "applied_profile_json", "previous_configured_profile_json",
+        "network_mode", "applied_immediately", "will_apply_on_next_response",
+        "dynamic_stage", "elapsed_seconds", "automatic", "word_delay_semantics", "qdisc_start_snapshot_json",
         "participant_adapter_name", "participant_interface_type", "participant_link_speed_mbps",
         "participant_rx_traffic_rate_mbps", "participant_tx_traffic_rate_mbps",
         "participant_wifi_signal_percent", "participant_wifi_channel", "participant_wifi_frequency_band",
@@ -891,18 +1010,40 @@ async def export_participant_research_workbook(
             json_value(source) if source is not None else None,
         ] + [((network_fields or {}).get(key)) for key in headers[32:]]
 
-    def profile_columns(configured=None, ack=None, verification=None, qdisc=None):
-        configured = configured or {}
+    def profile_columns(configured=None, ack=None, verification=None, qdisc=None,
+                        event_payload=None, event_type=None, event_at=None):
+        configured = configured if isinstance(configured, dict) else {}
         ack = ack or {}
-        verification = verification or ack.get("profile_verification") or {}
-        applied = ack.get("profile") or {}
+        event_payload = event_payload or {}
+        verification = verification or event_payload.get("network_profile_verification") or ack.get("profile_verification") or {}
+        applied = (event_payload.get("last_applied_profile") or {}) if "last_applied_profile" in event_payload else (ack.get("profile") or event_payload.get("applied_profile") or {})
+        previous = event_payload.get("previous_configured_profile") or event_payload.get("failed_configured_profile") or {}
         return {
+            "configured_word_delay_ms": configured.get("word_delay_ms"),
+            "configured_profile_name": configured.get("name"),
+            "configured_dynamic_profile": configured.get("dynamic_profile"),
+            "configured_dynamic_stage": configured.get("dynamic_stage"),
+            "configured_profile_json": json_value(configured) if configured else None,
+            "gateway_profile_event_type": event_type,
+            "gateway_profile_event_at_utc": iso(event_at),
+            "gateway_ack_json": json_value(ack) if ack else None,
+            "applied_profile_json": json_value(applied) if applied else None,
+            "previous_configured_profile_json": json_value(previous) if previous else None,
+            "network_mode": event_payload.get("network_mode"),
+            "applied_immediately": event_payload.get("applied_immediately"),
+            "will_apply_on_next_response": event_payload.get("will_apply_on_next_response"),
+            "dynamic_stage": event_payload.get("stage", configured.get("dynamic_stage")),
+            "elapsed_seconds": event_payload.get("elapsed_seconds"),
+            "automatic": event_payload.get("automatic"),
+            "word_delay_semantics": event_payload.get("word_delay_semantics"),
+            "qdisc_start_snapshot_json": json_value(event_payload.get("qdisc_start_snapshot") or ack.get("qdisc_counters"))
+                if (event_payload.get("qdisc_start_snapshot") or ack.get("qdisc_counters")) else None,
             "configured_latency_ms": configured.get("latency_ms"),
             "configured_jitter_ms": configured.get("jitter_ms"),
             "configured_packet_loss_pct": configured.get("loss_pct"),
             "configured_bandwidth_mbps": configured.get("bandwidth_mbps"),
-            "gateway_profile_applied": ack.get("applied"),
-            "gateway_profile_verified": verification.get("verified"),
+            "gateway_profile_applied": event_payload.get("gateway_profile_applied", ack.get("applied")),
+            "gateway_profile_verified": event_payload.get("gateway_profile_verified", verification.get("verified")),
             "applied_latency_ms": applied.get("latency_ms"),
             "applied_jitter_ms": applied.get("jitter_ms"),
             "applied_packet_loss_pct": applied.get("loss_pct"),
@@ -953,7 +1094,8 @@ async def export_participant_research_workbook(
             task_title=getattr(task, "title", None), status=assignment.status,
             payload={"sequence_no": assignment.sequence_no, "condition_order": assignment.condition_order,
                      "condition": assignment.condition, "started_at": iso(assignment.started_at),
-                     "completed_at": iso(assignment.completed_at)}, source=source_record(assignment)))
+                     "completed_at": iso(assignment.completed_at)}, source=source_record(assignment),
+            network_fields=profile_columns((assignment.condition or {}).get("network_profile") or {})))
 
     for trace in traces:
         task = tasks_by_id.get(trace.task_id)
@@ -971,23 +1113,29 @@ async def export_participant_research_workbook(
         assignment = assignments_by_id.get(trace.assignment_id) if trace else None
         task = tasks_by_id.get(trace.task_id) if trace else None
         trace_profile_events = [e for e in events if e.trace_id == trace.id and e.event_type in (
-            "network_profile_applied", "network_profile_changed_during_stream",
-            "network_profile_changed_during_task", "network_profile_verification_failed",
+            "network_profile_applied", "network_profile_changed", "network_profile_changed_during_stream",
+            "network_profile_changed_during_task", "network_profile_change_failed", "network_profile_verification_failed",
             "network_profile_apply_failed", "network_profile_apply_rollback",
             "network_profile_apply_rollback_failed", "baseline_only_no_gateway") and
             (e.occurred_at <= request_row.started_at or e.request_id == request_row.id)]
-        latest_profile_event = trace_profile_events[-1] if trace_profile_events else None
-        profile_event_payload = (latest_profile_event.payload or {}) if latest_profile_event else {}
-        configured_profile = (profile_event_payload.get("configured_network_profile") or
-                              profile_event_payload.get("network_profile") or
-                              profile_event_payload.get("configured_profile") or
-                              profile_event_payload.get("new_configured_profile") or
-                              ((assignment.condition or {}).get("network_profile", {}) if assignment else {}))
-        gateway_ack = profile_event_payload.get("gateway_ack") or {}
+        _fallback_configured = ((assignment.condition or {}).get("network_profile", {}) if assignment else {})
+        _profile_state = _network_profile_event_state(trace_profile_events, fallback_config=_fallback_configured)
+        latest_profile_event = _profile_state["latest_event"]
+        profile_event_payload = dict(_profile_state["latest_event_payload"])
+        profile_event_payload["last_applied_profile"] = _profile_state["applied_profile"]
+        profile_event_payload["gateway_profile_applied"] = _profile_state["gateway_profile_applied"]
+        profile_event_payload["gateway_profile_verified"] = _profile_state["gateway_profile_verified"]
+        profile_event_payload["network_profile_verification"] = _profile_state["verification"]
+        profile_event_payload["qdisc_start_snapshot"] = _profile_state["qdisc_start_snapshot"]
+        configured_profile = _profile_state["configured_profile"]
+        gateway_ack = _profile_state["gateway_ack"]
         request_qdisc_event = next((e for e in reversed(events) if e.request_id == request_row.id and
                                     e.event_type in ("network_qdisc_measurement", "network_qdisc_measurement_unavailable")), None)
         request_network_fields = profile_columns(configured_profile, gateway_ack,
-            profile_event_payload.get("network_profile_verification"), request_qdisc_event.payload if request_qdisc_event else None)
+            _profile_state["verification"], request_qdisc_event.payload if request_qdisc_event else None,
+            event_payload=profile_event_payload,
+            event_type=latest_profile_event.event_type if latest_profile_event else None,
+            event_at=latest_profile_event.occurred_at if latest_profile_event else None)
         if "network_profile_applied" in profile_event_payload:
             request_network_fields["gateway_profile_applied"] = profile_event_payload.get("network_profile_applied")
         if "gateway_profile_verified" in profile_event_payload:
@@ -1025,11 +1173,13 @@ async def export_participant_research_workbook(
             continue
         task = tasks_by_id.get(trace.task_id)
         event_payload = event.payload or {}
-        event_configured = (event_payload.get("configured_network_profile") or event_payload.get("network_profile") or
-                            event_payload.get("configured_profile") or event_payload.get("new_configured_profile") or {})
-        event_ack = event_payload.get("gateway_ack") or {}
+        event_configured = (event_payload.get("new_configured_profile") or event_payload.get("configured_network_profile")
+                            or event_payload.get("network_profile") or event_payload.get("configured_profile")
+                            or event_payload.get("requested_profile") or event_payload.get("profile") or {})
+        event_ack = event_payload.get("gateway_ack") or event_payload.get("rollback_gateway_ack") or {}
         event_network_fields = profile_columns(event_configured, event_ack,
-            event_payload.get("network_profile_verification"), event_payload if event.event_type.startswith("network_qdisc_measurement") else None)
+            event_payload.get("network_profile_verification"), event_payload if event.event_type.startswith("network_qdisc_measurement") else None,
+            event_payload=event_payload, event_type=event.event_type, event_at=event.occurred_at)
         if "network_profile_applied" in event_payload:
             event_network_fields["gateway_profile_applied"] = event_payload.get("network_profile_applied")
         if "gateway_profile_verified" in event_payload:
@@ -1136,11 +1286,29 @@ async def export_participant_research_workbook(
         baseline_down = baseline.get("tcp_download") or {}
         baseline_udp = baseline.get("udp") or {}
         platform_context = sample_payload.get("platform_context") or {}
-        sample_event = platform_context.get("gateway_profile_event_payload") or {}
-        sample_ack = sample_event.get("gateway_ack") or {}
-        sample_configured = platform_context.get("configured_network_profile") or {}
-        sample_verification = sample_ack.get("profile_verification") or sample_event.get("network_profile_verification") or {}
-        sample_network_fields = profile_columns(sample_configured, sample_ack, sample_verification)
+        _sample_clock = sample_payload.get("clock_sync") or {}
+        _sample_offset_ms = _sample_clock.get("offset_ms_server_minus_client")
+        _sample_server_time = (sample.sampled_at + timedelta(milliseconds=float(_sample_offset_ms))
+            if sample.sampled_at and _sample_offset_ms is not None else None)
+        _sample_events = [e for e in events if sample.trace_id and e.trace_id == sample.trace_id
+            and e.event_type in NETWORK_PROFILE_EVENT_TYPES and e.occurred_at and _sample_server_time
+            and e.occurred_at <= _sample_server_time]
+        _sample_state = _network_profile_event_state(_sample_events,
+            fallback_config=platform_context.get("configured_network_profile") or {})
+        sample_event = dict(_sample_state["latest_event_payload"] or (platform_context.get("gateway_profile_event_payload") or {}))
+        sample_event["last_applied_profile"] = _sample_state["applied_profile"]
+        sample_event["gateway_profile_applied"] = _sample_state["gateway_profile_applied"]
+        sample_event["gateway_profile_verified"] = _sample_state["gateway_profile_verified"]
+        sample_event["network_profile_verification"] = _sample_state["verification"]
+        sample_event["qdisc_start_snapshot"] = _sample_state["qdisc_start_snapshot"]
+        sample_ack = _sample_state["gateway_ack"] or (sample_event.get("gateway_ack") or {})
+        sample_configured = _sample_state["configured_profile"] or (platform_context.get("configured_network_profile") or {})
+        sample_verification = _sample_state["verification"] or sample_ack.get("profile_verification") or sample_event.get("network_profile_verification") or {}
+        _sample_latest = _sample_state["latest_event"]
+        sample_network_fields = profile_columns(sample_configured, sample_ack, sample_verification,
+            event_payload=sample_event,
+            event_type=_sample_latest.event_type if _sample_latest else platform_context.get("gateway_profile_event_type"),
+            event_at=_sample_latest.occurred_at if _sample_latest else platform_context.get("gateway_profile_event_at"))
         if "network_profile_applied" in sample_event:
             sample_network_fields["gateway_profile_applied"] = sample_event.get("network_profile_applied")
         if "gateway_profile_verified" in sample_event:
@@ -1182,11 +1350,11 @@ async def export_participant_research_workbook(
     readme = wb.active
     readme.title = "Read Me"
     readme_rows = [
-        ["LLM QoE Lab — Participant Research Dataset", ""],
+        ["LLM QoE Lab â€” Participant Research Dataset", ""],
         ["Participant code", participant.participant_code],
         ["Exported at UTC", utcnow().isoformat()],
         ["Schema version", "participant-experiment-ledger-v3-network-conditions"],
-        ["Workbook structure", "One consolidated data sheet per experiment, plus this Read Me and an Experiment Manifest."],
+        ["Workbook structure", "One consolidated data sheet per experiment, plus this Read Me, an Experiment Manifest and a Field Guide."],
         ["Row model", "Each row is one source record. record_type identifies the source table; source_record_json preserves the complete source row."],
         ["Join keys", "experiment_id, assignment_id, task_id, trace_id and request_id link records without multiplying event or request rows."],
         ["Network attribution", "Windows participant-agent samples are linked to the participant experiment session and the active assignment/trace/request when available."],
@@ -1259,9 +1427,166 @@ async def export_participant_research_workbook(
         width = min(48, max(14, max((len(str(c.value or "")) for c in sample_cells), default=10) + 2))
         manifest.column_dimensions[get_column_letter(col_idx)].width = width
 
+    # PARTICIPANT_WORKBOOK_FIELD_GUIDE_V1
+    _participant_labels = {
+        "record_type":"Record Type","record_id":"Record ID","experiment_id":"Experiment ID",
+        "experiment_name":"Experiment Name","participant_user_id":"Participant User ID",
+        "participant_code":"Participant Code","assignment_id":"Assignment ID","task_id":"Task ID",
+        "task_code":"Task Code","task_title":"Task Title","trace_id":"Trace ID","request_id":"Request ID",
+        "occurred_at_utc":"Record Time (UTC)","status":"Record Status","provider_model":"AI Provider / Model",
+        "prompt_text":"Prompt Text","response_text":"AI Response Text","ttft_ms":"Time to First Token (ms)",
+        "itl_mean_ms":"Mean Inter-Token Latency (ms)","tpot_ms":"Time per Output Token (ms)",
+        "queue_time_ms":"Queue Time (ms)","server_e2e_latency_ms":"Server End-to-End Latency (ms)",
+        "input_tokens":"Input Tokens","output_tokens":"Output Tokens","chunk_count":"Response Chunk Count",
+        "response_bytes":"Response Size (Bytes)","response_chars":"Response Length (Characters)",
+        "qoe_score_1_to_5":"QoE Score (1â€“5)","instrument":"Questionnaire Instrument",
+        "answers_json":"Questionnaire Answers (JSON)","payload_json":"Complete Payload (JSON)",
+        "source_record_json":"Complete Source Record (JSON)","configured_latency_ms":"Configured Network Delay (ms)",
+        "configured_jitter_ms":"Configured Jitter (ms)","configured_packet_loss_pct":"Configured Packet Loss (%)",
+        "configured_bandwidth_mbps":"Configured Bandwidth Limit (Mbps)",
+        "gateway_profile_applied":"Gateway Reported Applied","gateway_profile_verified":"Gateway Verification Passed",
+        "applied_latency_ms":"Gateway-Reported Applied Delay (ms)","applied_jitter_ms":"Gateway-Reported Applied Jitter (ms)",
+        "applied_packet_loss_pct":"Gateway-Reported Applied Packet Loss (%)",
+        "applied_bandwidth_mbps":"Gateway-Reported Applied Bandwidth (Mbps)",
+        "gateway_profile_verification_json":"Gateway Verification Details (JSON)",
+        "gateway_qdisc_measurement_json":"Gateway qdisc Measurement (JSON)"
+    }
+    _participant_labels.update({
+        "configured_word_delay_ms":"Configured Word Presentation Delay (ms)",
+        "configured_profile_name":"Configured Profile Name",
+        "configured_dynamic_profile":"Dynamic Profile Enabled",
+        "configured_dynamic_stage":"Configured Dynamic Stage",
+        "configured_profile_json":"Configured Network Profile (JSON)",
+        "gateway_profile_event_type":"Gateway Profile Event Type",
+        "gateway_profile_event_at_utc":"Gateway Profile Event Time (UTC)",
+        "gateway_ack_json":"Gateway Acknowledgement (JSON)",
+        "applied_profile_json":"Gateway-Reported Applied Profile (JSON)",
+        "previous_configured_profile_json":"Previous Configured Profile (JSON)",
+        "network_mode":"Network Application Mode",
+        "applied_immediately":"Applied Immediately",
+        "will_apply_on_next_response":"Will Apply on Next Response",
+        "dynamic_stage":"Dynamic Profile Stage",
+        "elapsed_seconds":"Elapsed Time (Seconds)",
+        "automatic":"Automatically Triggered Change",
+        "word_delay_semantics":"Word Delay Semantics",
+        "qdisc_start_snapshot_json":"Starting qdisc Snapshot (JSON)"
+    })
+    _participant_network_docs = {
+        "configured_profile_name": ("Name of the assigned/requested network profile.", "Read from assignment condition or the latest applicable profile event.", "Experiment assignment / Event ledger", "Text", "When a named profile exists.", "A configured profile is not proof of gateway application."),
+        "configured_latency_ms": ("One-way delay value configured for emulation.", "Read from the configured profile latency_ms field.", "Experiment assignment / Event ledger", "ms", "When the profile defines latency_ms.", "Configured input; measured RTT and one-way delay are separate."),
+        "configured_jitter_ms": ("Jitter value configured for emulation.", "Read from the configured profile jitter_ms field.", "Experiment assignment / Event ledger", "ms", "When the profile defines jitter_ms.", "Not the same as measured UDP jitter or RTT variation."),
+        "configured_packet_loss_pct": ("Packet-loss percentage configured for emulation.", "Read from the configured profile loss_pct field.", "Experiment assignment / Event ledger", "%", "When the profile defines loss_pct.", "Configured target; measured loss is a separate observation."),
+        "configured_bandwidth_mbps": ("Bandwidth cap configured for emulation.", "Read from the configured profile bandwidth_mbps field.", "Experiment assignment / Event ledger", "Mbps", "When the profile defines bandwidth_mbps.", "Configured cap; not measured throughput."),
+        "configured_word_delay_ms": ("Application-level word-presentation pacing delay.", "Read from configured profile word_delay_ms.", "Experiment assignment / request configuration", "ms", "When the profile defines word_delay_ms.", "Not physical network latency."),
+        "configured_dynamic_profile": ("Whether a staged dynamic profile is configured.", "Read from dynamic_profile in the configured profile.", "Experiment assignment / Event ledger", "Boolean", "When present in the configured profile.", "Does not prove all stages were applied."),
+        "configured_dynamic_stage": ("Stage identifier included in the configured profile.", "Read from dynamic_stage in the configured profile.", "Experiment assignment / Event ledger", "Stage identifier", "When explicitly recorded.", "Use the event history and timestamps for transitions."),
+        "configured_profile_json": ("Complete configured profile, including values not flattened into separate columns.", "Serialized from assignment or event configuration.", "Experiment assignment / Event ledger", "JSON", "When a configured profile exists.", "Configuration is not gateway verification or measured performance."),
+        "gateway_profile_applied": ("Gateway-reported result of the latest application attempt.", "Read from gateway acknowledgement applied flag or explicit event field.", "Gateway acknowledgement / Event ledger", "Boolean", "When an application attempt was recorded.", "Check gateway_profile_verified separately."),
+        "gateway_profile_verified": ("Whether gateway verification reported the live profile as matching.", "Read from profile_verification.verified or event field.", "Gateway verification payload", "Boolean", "When a verification result exists.", "Do not describe a profile as verified when this is false or missing."),
+        "applied_latency_ms": ("Latency value from the latest gateway acknowledgement reporting application.", "Read from the last applied acknowledgement, not simply the latest requested profile event.", "Gateway acknowledgement", "ms", "When the gateway reported an applied profile.", "Gateway-reported value; verification is separate."),
+        "applied_jitter_ms": ("Jitter value from the latest gateway acknowledgement reporting application.", "Read from the last applied acknowledgement profile.", "Gateway acknowledgement", "ms", "When the gateway reported an applied profile.", "Gateway-reported value; not measured jitter."),
+        "applied_packet_loss_pct": ("Packet-loss value from the latest gateway acknowledgement reporting application.", "Read from the last applied acknowledgement profile.", "Gateway acknowledgement", "%", "When the gateway reported an applied profile.", "Gateway-reported value; measured packet loss is separate."),
+        "applied_bandwidth_mbps": ("Bandwidth limit from the latest gateway acknowledgement reporting application.", "Read from the last applied acknowledgement profile.", "Gateway acknowledgement", "Mbps", "When the gateway reported an applied profile.", "Gateway-reported cap; measured throughput is separate."),
+        "gateway_profile_event_type": ("Latest relevant network-profile event type at the sample/request time.", "Read from the trace-linked Event record.", "Application Event ledger", "Event type", "When a relevant event exists.", "Can be a change, failure, rollback or application event."),
+        "gateway_profile_event_at_utc": ("UTC timestamp of the latest relevant network-profile event.", "Read from Event.occurred_at.", "Application Event ledger", "UTC timestamp", "When a relevant event exists.", "Not necessarily the exact instant every packet experienced the setting."),
+        "gateway_profile_verification_json": ("Complete gateway profile-verification details.", "Serialized from the latest available verification payload.", "Gateway verification payload", "JSON", "When verification details exist.", "Inspect the verified flag and reported live qdisc state."),
+        "gateway_ack_json": ("Complete latest gateway acknowledgement.", "Serialized from gateway_ack or rollback_gateway_ack.", "Gateway acknowledgement", "JSON", "When a gateway acknowledgement exists.", "A gateway report; preserve verification as a separate field."),
+        "applied_profile_json": ("Complete profile object from the last acknowledgement reporting application.", "Serialized from the most recent applied gateway acknowledgement.", "Gateway acknowledgement", "JSON", "When an applied profile is reported.", "Can differ from a newer configured profile if a change failed or is deferred."),
+        "previous_configured_profile_json": ("Profile selected before the recorded change/failure.", "Read from previous_configured_profile or failed_configured_profile.", "Application Event ledger", "JSON", "When recorded by a profile-change event.", "Useful for reconstructing transitions; does not prove prior application."),
+        "network_mode": ("Application mode recorded for the profile change.", "Read from network-profile event payload.", "Application Event ledger", "Text", "When network_mode is recorded.", "Check application and verification flags."),
+        "applied_immediately": ("Whether a dynamic profile change was reported as applied immediately.", "Read from profile-change event.", "Application Event ledger", "Boolean", "When recorded.", "False may indicate deferred application."),
+        "will_apply_on_next_response": ("Whether the new profile is scheduled for the next response.", "Read from profile-change event or acknowledgement.", "Application Event ledger", "Boolean", "When recorded.", "A scheduled change is not already applied."),
+        "dynamic_stage": ("Stage identifier associated with a dynamic profile event.", "Read from event stage or configured dynamic_stage.", "Application Event ledger", "Stage identifier", "When a stage is recorded.", "Pair with elapsed_seconds and UTC event time."),
+        "elapsed_seconds": ("Elapsed time when the dynamic stage event was triggered.", "Read from event payload.", "Application Event ledger", "Seconds", "When recorded on a dynamic event.", "Confirm the schedule's time origin in the experiment protocol."),
+        "automatic": ("Whether the dynamic change was automatically triggered.", "Read from event payload.", "Application Event ledger", "Boolean", "When recorded.", "Distinguishes scheduled from manually initiated changes."),
+        "word_delay_semantics": ("How application-level word delay is intended to take effect.", "Read from event payload.", "Application Event ledger", "Text", "When recorded.", "Word pacing is distinct from physical network delay."),
+        "qdisc_start_snapshot_json": ("Starting traffic-control qdisc counters captured around profile application.", "Serialized from qdisc_start_snapshot or acknowledgement counters.", "Gateway traffic-control diagnostics", "JSON counters", "When captured by the gateway.", "Requires a later matching snapshot to calculate deltas."),
+        "gateway_qdisc_measurement_json": ("Complete gateway qdisc measurement payload associated with the participant record.", "Serialized from gateway qdisc measurement telemetry.", "Gateway traffic-control diagnostics", "JSON", "When qdisc measurement data is attached to the participant record.", "Inspect interface, measurement window and counter semantics before interpreting."),
+    }
+    def _participant_category(_field):
+        _groups = [
+            ("Identity & Join Keys", {"record_type","record_id","experiment_id","experiment_name","participant_user_id","participant_code","assignment_id","task_id","task_code","task_title","trace_id","request_id"}),
+            ("Record Timing & Status", {"occurred_at_utc","status"}),
+            ("AI Prompt & Response", {"provider_model","prompt_text","response_text"}),
+            ("AI Timing & Generation", {"ttft_ms","itl_mean_ms","tpot_ms","queue_time_ms","server_e2e_latency_ms","input_tokens","output_tokens","chunk_count","response_bytes","response_chars"}),
+            ("Participant Feedback", {"qoe_score_1_to_5","instrument","answers_json"}),
+            ("Configured Network Profile", {"configured_latency_ms","configured_jitter_ms","configured_packet_loss_pct","configured_bandwidth_mbps","configured_word_delay_ms","configured_profile_name","configured_dynamic_profile","configured_dynamic_stage","configured_profile_json"}),
+            ("Dynamic Configuration History", {"gateway_profile_event_type","gateway_profile_event_at_utc","previous_configured_profile_json","network_mode","applied_immediately","will_apply_on_next_response","dynamic_stage","elapsed_seconds","automatic","word_delay_semantics"}),
+            ("Gateway Applied & Verified Profile", {"gateway_profile_applied","gateway_profile_verified","applied_latency_ms","applied_jitter_ms","applied_packet_loss_pct","applied_bandwidth_mbps","gateway_profile_verification_json","gateway_qdisc_measurement_json","gateway_ack_json","applied_profile_json","qdisc_start_snapshot_json"}),
+            ("Participant Interface & Network", {x for x in headers if x.startswith("participant_")}),
+            ("Raw Provenance & Payloads", {"payload_json","source_record_json"})
+        ]
+        for _name,_members in _groups:
+            if _field in _members:
+                return _name
+        return "Additional / Supporting Information"
+    _data_sheets = [s for s in wb.worksheets if s.title.startswith("E") and s.title.endswith("_Data")]
+    _guide_rows = []
+    for _ds in (_data_sheets or [None]):
+        _sheet_name = _ds.title if _ds else "E##_Data (per experiment)"
+        for _field in headers:
+            _label = _participant_labels.get(_field, " ".join(x.upper() if x.lower() in {"id","utc","json","ttft","itl","tpot","qoe","icmp","tcp","udp"} else x.capitalize() for x in _field.replace("_"," ").split()))
+            _doc = _participant_network_docs.get(_field)
+            if _doc:
+                _guide_rows.append([_sheet_name,_participant_category(_field),_label,_field,*_doc])
+            else:
+                _guide_rows.append([_sheet_name,_participant_category(_field),_label,_field,
+                    f"{_label}; retained from the original application record or telemetry payload.",
+                    "Read from the source record or expanded from its structured JSON payload.",
+                    "Application database, gateway acknowledgement or participant network agent, depending on record_type.",
+                    "Unit is stated in the field name where applicable.",
+                    "Available only when the corresponding source record and measurement exist.",
+                    "Blank means not reported or not applicable; it is not zero."])
+    for _ds in _data_sheets:
+        _ds.insert_rows(1)
+        _ds.freeze_panes = "A3"
+        _start = 1
+        _last = None
+        for _col,_field in enumerate(headers,1):
+            _cat = _participant_category(_field)
+            _ds.cell(2,_col).value = _participant_labels.get(_field, " ".join(x.upper() if x.lower() in {"id","utc","json","ttft","itl","tpot","qoe","icmp","tcp","udp"} else x.capitalize() for x in _field.replace("_"," ").split()))
+            if _last is None:
+                _last = _cat
+            elif _cat != _last:
+                _ds.merge_cells(start_row=1,start_column=_start,end_row=1,end_column=_col-1)
+                _ds.cell(1,_start).value = _last
+                _start = _col
+                _last = _cat
+        if headers:
+            _ds.merge_cells(start_row=1,start_column=_start,end_row=1,end_column=len(headers))
+            _ds.cell(1,_start).value = _last
+        _ds.auto_filter.ref = f"A2:{get_column_letter(len(headers))}{_ds.max_row}"
+        _ds.row_dimensions[1].height = 30
+        _ds.row_dimensions[2].height = 42
+        for _cell in _ds[1]:
+            if _cell.value is not None:
+                _cell.font = Font(bold=True,color="FFFFFF")
+                _cell.fill = PatternFill("solid",fgColor="24476A")
+                _cell.alignment = Alignment(horizontal="center",vertical="center",wrap_text=True)
+        for _cell in _ds[2]:
+            _cell.font = Font(bold=True,color="18334D")
+            _cell.fill = PatternFill("solid",fgColor="DCE6F1")
+            _cell.alignment = Alignment(horizontal="center",vertical="center",wrap_text=True)
+    _guide = wb.create_sheet("Field Guide")
+    _guide_headers = ["Worksheet","Category","Readable Field Name","Original Field Name","What It Captures","How It Is Captured","Data Source","Unit","When It Is Available","Interpretation / Research Notes"]
+    _guide.append(_guide_headers)
+    for _row in _guide_rows:
+        _guide.append(_row)
+    _guide.freeze_panes = "A2"
+    _guide.auto_filter.ref = _guide.dimensions
+    _guide.sheet_view.showGridLines = False
+    _guide.row_dimensions[1].height = 36
+    for _cell in _guide[1]:
+        _cell.font = Font(bold=True,color="FFFFFF")
+        _cell.fill = PatternFill("solid",fgColor="20364B")
+        _cell.alignment = Alignment(horizontal="center",vertical="center",wrap_text=True)
+    for _idx,_width in enumerate([26,34,36,36,58,62,44,28,48,58],1):
+        _guide.column_dimensions[get_column_letter(_idx)].width = _width
+
     output = BytesIO()
     wb.save(output)
     safe_code = re.sub(r"[^A-Za-z0-9_-]", "_", participant.participant_code or "participant")
     filename = f"llm-qoe-participant-{safe_code}-experiment-ledger.xlsx"
     return Response(output.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+

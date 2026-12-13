@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory = $true)][string]$Server,
     [Parameter(Mandatory = $false)][string]$PairCode,
     [Parameter(Mandatory = $false)][ValidateRange(2,30)][int]$IntervalSeconds = 5
@@ -7,10 +7,17 @@ param(
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$BaseUrl = $Server.TrimEnd("/")
-if (-not $BaseUrl.StartsWith("https://", [StringComparison]::OrdinalIgnoreCase)) {
-    throw "Use the public HTTPS URL for the research platform."
+$Server = $Server.Trim()
+if ($Server -notmatch '^https?://') {
+    $Server = "http://" + $Server
 }
+
+$ParsedServer = $null
+if (-not [Uri]::TryCreate($Server, [UriKind]::Absolute, [ref]$ParsedServer) -or
+    $ParsedServer.Scheme -notin @("http", "https")) {
+    throw "Invalid server address. Use localhost:8088 or an HTTP/HTTPS URL."
+}
+$BaseUrl = $Server.TrimEnd("/")
 if ([string]::IsNullOrWhiteSpace($PairCode)) {
     $PairCode = Read-Host "Enter the one-time participant pairing code"
 }
@@ -452,3 +459,4 @@ while ([DateTime]::UtcNow -lt $ExpiresAt) {
 }
 
 Write-Host "Agent finished. Samples uploaded: $SampleCount"
+
