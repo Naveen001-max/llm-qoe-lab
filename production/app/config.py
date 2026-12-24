@@ -56,6 +56,12 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("GROQ_API_KEY", "LLM_API_KEY"),
     )
 
+    # Optional third slot for a local OpenAI-compatible endpoint (Qwen/vLLM).
+    llm_local_provider: str = Field(default="openai_compatible", validation_alias=AliasChoices("LOCAL_LLM_PROVIDER"))
+    llm_local_base_url: str = Field(default="http://host.docker.internal:8000/v1", validation_alias=AliasChoices("LOCAL_LLM_BASE_URL"))
+    llm_local_model: str = Field(default="axteam/Qwen3.5-4B-AWQ-4bit", validation_alias=AliasChoices("LOCAL_LLM_MODEL"))
+    llm_local_api_key: str = Field(default="", validation_alias=AliasChoices("LOCAL_LLM_API_KEY"))
+
     llm_model_repository: str = ""
     llm_model_revision: str = ""
     llm_max_model_len: int = 8192

@@ -62,15 +62,15 @@ class StudyTaskTurnIn(BaseModel):
 
 
 def gateway_token_value():
-    """Read only the dedicated generated gateway token; never log or return it."""
+    """Return the Windows controller bearer token without logging or exposing it."""
+    configured = (settings.gateway_token or "").strip()
+    if configured:
+        return configured
     token_path = Path(settings.gateway_token_file)
     try:
-        token = token_path.read_text(encoding="utf-8").strip()
-        if token:
-            return token
+        return token_path.read_text(encoding="utf-8").strip()
     except (OSError, UnicodeError):
-        pass
-    return settings.gateway_token or ""
+        return ""
 
 
 REQUESTS = Counter("llm_qoe_requests_total","LLM QoE API requests",["route","status"])
@@ -170,6 +170,16 @@ def configured_llm_provider(provider_name: str):
             "max_model_len": settings.llm_max_model_len,
             "max_num_seqs": settings.llm_max_num_seqs,
         },
+        {
+            "provider": settings.llm_local_provider,
+            "model": settings.llm_local_model,
+            "base_url": settings.llm_local_base_url,
+            "api_key": settings.llm_local_api_key,
+            "repository": None,
+            "revision": None,
+            "max_model_len": settings.llm_max_model_len,
+            "max_num_seqs": settings.llm_max_num_seqs,
+        },
     ]
     for slot in slots:
         if (slot["provider"] or "").strip().lower() == wanted:
@@ -214,50 +224,53 @@ async def get_gateway_status():
         return response.json()
 
 
+# One physical network profile is selected per completed LLM response.
+# Values are the five impairment levels previously used by the timed schedule,
+# now held constant for the full response instead of changing mid-stream.
+RESPONSE_NETWORK_PROFILES = (
+    {"name": "response-profile-1", "latency_ms": 30,  "jitter_ms": 8,   "loss_pct": 0.2, "bandwidth_mbps": 10.0},
+    {"name": "response-profile-2", "latency_ms": 100, "jitter_ms": 25,  "loss_pct": 0.8, "bandwidth_mbps": 5.0},
+    {"name": "response-profile-3", "latency_ms": 220, "jitter_ms": 55,  "loss_pct": 1.8, "bandwidth_mbps": 2.0},
+    {"name": "response-profile-4", "latency_ms": 380, "jitter_ms": 95,  "loss_pct": 3.5, "bandwidth_mbps": 1.0},
+    {"name": "response-profile-5", "latency_ms": 550, "jitter_ms": 140, "loss_pct": 5.0, "bandwidth_mbps": 0.5},
+)
+
 async def gateway_is_ready():
+    """Check the Windows NDIS controller and the selected physical HP Ethernet adapter."""
     if not (settings.gateway_control_url and gateway_token_value()):
         return False
     try:
         status = await get_gateway_status()
-        counters = status.get("qdisc_counters", {}) if isinstance(status, dict) else {}
-        return bool(counters.get("ingress_supported"))
+        adapter = status.get("adapter") or {}
+        return bool(
+            status.get("available") is True
+            and status.get("driver") is True
+            and adapter.get("index") == 1
+            and str(adapter.get("mac", "")).lower().replace("-", ":") == "f0:4e:a4:2b:ff:9d"
+        )
     except Exception:
         return False
 
 
+async def wait_for_gateway_egress_drain(timeout_seconds: float = 6.0):
+    """SoftPerfect does not expose Linux tc backlog; do not fabricate a drain result."""
+    return {
+        "drained": False,
+        "available": False,
+        "reason": "physical_ethernet_queue_drain_not_exposed_by_softperfect_controller",
+        "check": "not_applicable_windows_ndis"
+    }
+
+
 def calculate_qdisc_deltas(start_snapshot: dict | None, end_snapshot: dict | None):
-    """Return per-qdisc tc counter deltas; preserve WAN and IFB directions separately."""
-    if not start_snapshot or not end_snapshot:
-        return {"available": False, "reason": "missing_start_or_end_qdisc_snapshot"}
-    fields = ("bytes", "packets", "dropped", "overlimits", "requeues")
-    result = {"available": True, "counter_source": "tc -s qdisc show",
-              "wan_interface": end_snapshot.get("wan_interface"),
-              "ifb_interface": end_snapshot.get("ifb_interface"),
-              "wan_qdisc_deltas": [], "ifb_qdisc_deltas": [],
-              "measurement_note": (
-                  "Counters are per qdisc and are not summed across parent/child qdiscs. "
-                  "The window begins after profile application and ends before baseline reset. "
-                  "It includes a small amount of gateway-control traffic and is not a pure application-packet count."
-              )}
-    for source_key, target_key in (("wan_qdiscs", "wan_qdisc_deltas"), ("ifb_qdiscs", "ifb_qdisc_deltas")):
-        before = {(x.get("device"), x.get("kind"), x.get("handle"), x.get("placement")): x
-                  for x in start_snapshot.get(source_key, [])}
-        after = {(x.get("device"), x.get("kind"), x.get("handle"), x.get("placement")): x
-                 for x in end_snapshot.get(source_key, [])}
-        for key in sorted(set(before) | set(after), key=lambda x: tuple(str(v) for v in x)):
-            old, new = before.get(key), after.get(key)
-            row = {"device": key[0], "kind": key[1], "handle": key[2], "placement": key[3],
-                   "counter_reset_or_qdisc_changed": old is None or new is None}
-            for field in fields:
-                if old is None or new is None:
-                    row[field] = None
-                else:
-                    delta = int(new.get(field, 0)) - int(old.get(field, 0))
-                    row[field] = delta if delta >= 0 else None
-                    if delta < 0:
-                        row["counter_reset_or_qdisc_changed"] = True
-            result[target_key].append(row)
-    return result
+    """Linux tc qdisc counters are not valid measurements for the Windows physical NIC."""
+    return {
+        "available": False,
+        "counter_source": "not_available",
+        "reason": "linux_tc_qdisc_counters_do_not_measure_windows_physical_ethernet",
+        "start_snapshot_present": bool(start_snapshot),
+        "end_snapshot_present": bool(end_snapshot)
+    }
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -663,6 +676,7 @@ async def freeze_models(experiment_id: str, body: ModelFreezeIn, db: AsyncSessio
             available = sorted({
                 (settings.llm_provider or "").lower(),
                 (settings.llm_fallback_provider or "").lower(),
+                (settings.llm_local_provider or "").lower(),
             } - {""})
             raise HTTPException(422, f"Provider '{requested_provider}' is not configured. Available providers: {', '.join(available) or 'none'}")
         provider = selected["provider"]
@@ -674,7 +688,7 @@ async def freeze_models(experiment_id: str, body: ModelFreezeIn, db: AsyncSessio
         max_model_len = selected["max_model_len"]
         max_num_seqs = selected["max_num_seqs"]
 
-        if provider in {"gemini", "groq", "openai_compatible"} and not api_key:
+        if provider in {"gemini", "groq"} and not api_key:
             raise HTTPException(409, f"{provider.upper()} API key is not configured in .env.production; the key value will not be displayed.")
         if not model_id or not base_url:
             raise HTTPException(409, f"{provider.upper()} provider, model ID and base URL must be configured server-side")
@@ -1110,11 +1124,102 @@ async def pair_participant_network_agent(body: dict, db: AsyncSession = Depends(
     return {
         "access_token": token,
         "token_type": "Bearer",
+        "session_id": session.id,
+        "experiment_id": session.experiment_id,
+        "started_at": session.started_at.isoformat(),
         "expires_at": session.expires_at.isoformat(),
         "sample_interval_seconds": 5,
         "iperf3_target_host": settings.participant_network_iperf3_host or None,
         "iperf3_target_port": settings.participant_network_iperf3_port,
         "iperf3_udp_bitrate": settings.participant_network_iperf3_udp_bitrate,
+    }
+
+
+@app.get("/api/participant/network-agent/session-control")
+async def participant_network_agent_session_control(
+    request: Request, db: AsyncSession = Depends(get_db)
+):
+    """Expose only the paired agent's own session deadline and task completion state."""
+    authorization = request.headers.get("authorization", "")
+    if not authorization.lower().startswith("bearer "):
+        raise HTTPException(401, "Participant network-agent token required")
+    token = authorization.split(None, 1)[1].strip()
+    try:
+        claims = jwt.decode(token, settings.jwt_secret, algorithms=["HS256"])
+        if claims.get("type") != "participant_network_agent":
+            raise ValueError("wrong token type")
+    except Exception:
+        raise HTTPException(401, "Invalid or expired participant network-agent token")
+
+    user = await db.get(User, claims.get("sub"))
+    session = await db.get(ParticipantExperimentSession, claims.get("session_id"))
+    if (
+        not user or not user.active or not session
+        or session.participant_id != user.id
+        or session.experiment_id != claims.get("experiment_id")
+    ):
+        raise HTTPException(401, "Participant network-agent session is invalid")
+    if not user.consent_at or user.consent_version != settings.consent_version:
+        raise HTTPException(403, "Current study consent is required")
+
+    now = utcnow()
+    if session.status != "active" or _aware_utc(session.expires_at) <= now:
+        if session.status == "active":
+            await _expire_participant_experiment_session(db, session)
+        return {
+            "session_id": session.id,
+            "session_status": "expired",
+            "started_at": _aware_utc(session.started_at).isoformat(),
+            "expires_at": _aware_utc(session.expires_at).isoformat(),
+            "remaining_seconds": 0,
+            "remaining_seconds_exact": 0.0,
+            "assignments_total": 0,
+            "assignments_completed": 0,
+            "all_assigned_tasks_completed": False,
+            "all_assigned_tasks_completed_at": None,
+            "stop_reason": "time_expired",
+        }
+
+    assignment_rows = (await db.scalars(select(Assignment).where(
+        Assignment.experiment_id == session.experiment_id,
+        Assignment.participant_id == session.participant_id,
+        Assignment.assigned_at <= session.expires_at,
+    ).order_by(
+        Assignment.attempt_no.desc(), Assignment.assigned_at.desc(),
+        Assignment.sequence_no.asc(),
+    ))).all()
+    # Match the participant assignments page: only the latest attempt per task
+    # is part of the current assigned-task set. Older attempts remain in exports.
+    latest_by_task = {}
+    for item in assignment_rows:
+        latest_by_task.setdefault(item.task_id, item)
+    assignments = list(latest_by_task.values())
+    total = len(assignments)
+    completed = sum(1 for item in assignments if item.status == "completed")
+    all_completed = total > 0 and completed == total
+    completed_at_values = [
+        _aware_utc(item.completed_at) for item in assignments
+        if item.status == "completed" and item.completed_at is not None
+    ]
+    all_completed_at = (
+        max(completed_at_values).isoformat() if completed_at_values
+        else (now.isoformat() if all_completed else None)
+    )
+
+    session.agent_last_seen_at = now
+    await db.commit()
+    return {
+        "session_id": session.id,
+        "session_status": session.status,
+        "started_at": _aware_utc(session.started_at).isoformat(),
+        "expires_at": _aware_utc(session.expires_at).isoformat(),
+        "remaining_seconds": _experiment_session_remaining(session),
+        "remaining_seconds_exact": max(0.0, (_aware_utc(session.expires_at) - now).total_seconds()),
+        "assignments_total": total,
+        "assignments_completed": completed,
+        "all_assigned_tasks_completed": all_completed,
+        "all_assigned_tasks_completed_at": all_completed_at,
+        "stop_reason": "all_tasks_completed" if all_completed else None,
     }
 
 
@@ -1264,7 +1369,7 @@ async def receive_participant_network_agent_sample(
     if session.active_trace_id:
         application_event = await db.scalar(select(Event).where(
             Event.trace_id == session.active_trace_id,
-            Event.event_type.in_(("network_profile_applied", "network_profile_changed_during_stream",
+            Event.event_type.in_(("response_network_profile_applied", "network_profile_applied", "network_profile_changed_during_stream",
                                   "network_profile_changed_during_task", "network_profile_verification_failed",
                                   "network_profile_apply_failed", "network_profile_apply_rollback",
                                   "network_profile_apply_rollback_failed", "baseline_only_no_gateway"))
@@ -1627,95 +1732,42 @@ async def prepare_network_profile(body: PrepareIn, db: AsyncSession=Depends(get_
     if not acquired:
         raise HTTPException(409,"The shared network-emulation gateway is currently reserved by another participant. Retry shortly.")
     prepared_key=f"qoe:prepared:{trace.id}"
-    gateway_apply_attempted = False
     try:
-        profile=(assignment.condition or {}).get("network_profile",{})
-        has_impairment=any(float(profile.get(k,0) or 0) != 0
-                           for k in ("latency_ms","jitter_ms","loss_pct","bandwidth_mbps"))
-        if await gateway_is_ready():
-            gateway_apply_attempted = True
-            ack=await apply_gateway_profile(profile)
-        elif has_impairment:
-            raise RuntimeError("GATEWAY_FULL_DUPLEX_SHAPING_NOT_READY")
-        else:
-            ack={"applied":False,"reason":"full_duplex_gateway_unavailable; baseline network only"}
-        applied=bool(ack.get("applied", False)) if isinstance(ack,dict) else False
-        profile_verification = (ack.get("profile_verification") or {}) if isinstance(ack, dict) else {}
-        verified = bool(profile_verification.get("verified"))
-        if applied and not verified:
-            await record_event(db, trace.id, "network_profile_verification_failed", {
-                "configured_profile": profile,
-                "gateway_ack": ack,
-                "gateway_profile_applied": applied,
-                "gateway_profile_verified": False,
-                "verification_reason": "gateway_ack_did_not_confirm_live_tc_configuration",
-            }, participant_id=user.id)
-            await db.commit()
-            raise RuntimeError("GATEWAY_PROFILE_VERIFICATION_FAILED")
-        if has_impairment and not applied:
-            await record_event(db, trace.id, "network_profile_apply_failed", {
-                "configured_profile": profile, "gateway_ack": ack,
-                "gateway_profile_applied": False, "gateway_profile_verified": False,
-            }, participant_id=user.id)
-            await db.commit()
-            raise RuntimeError("GATEWAY_PROFILE_NOT_APPLIED")
+        if not await gateway_is_ready():
+            raise HTTPException(503, "The Admin-to-Participant egress gateway on eth0 is not ready.")
+        status = await get_gateway_status()
+        qdisc_start = (status.get("qdisc_counters") or {}) if isinstance(status, dict) else {}
         await redis_client.set(prepared_key,lock.local.token,ex=120)
-        qdisc_start = ack.get("qdisc_counters") if isinstance(ack, dict) else None
-        if qdisc_start:
-            await redis_client.set(f"qoe:qdisc_start:{trace.id}", json.dumps(qdisc_start), ex=3600)
+        await redis_client.set(f"qoe:qdisc_start:{trace.id}", json.dumps(qdisc_start), ex=3600)
         await redis_client.set("qoe:active_trace", trace.id, ex=120)
         await redis_client.set("qoe:active_participant", user.id, ex=120)
-        await redis_client.set(f"qoe:active_profile:{trace.id}", json.dumps(profile), ex=3600)
-        await record_event(
-            db,trace.id,
-            "network_profile_applied" if applied else "baseline_only_no_gateway",
-            {"network_profile":profile,"configured_network_profile":profile,
-             "network_profile_applied":applied,"gateway_profile_applied":applied,
-             "gateway_profile_verified":verified,
-             "network_profile_verification":profile_verification,
-             "network_mode":"gateway-shaped" if applied and verified else "baseline-only",
-             "gateway_ack":ack,"qdisc_start_snapshot":qdisc_start,"lease_seconds":120},
-            participant_id=user.id,
-        )
+        await redis_client.set(f"qoe:active_profile:{trace.id}", json.dumps({"name":"pending-response-profile"}), ex=3600)
+        await record_event(db, trace.id, "network_profile_prepared_deferred", {
+            "network_mode": "gateway-egress-only",
+            "target_interface": "eth0",
+            "profile_application": "deferred_until_response_stream_starts",
+            "note": "No impairment profile is changed during prepare; one profile is applied at response start.",
+            "qdisc_start_snapshot": qdisc_start,
+            "lease_seconds": 120,
+        }, participant_id=user.id)
         await db.commit()
-        return {"prepared":True,"network_profile_applied":applied,
-                "gateway_profile_verified":verified,
-                "network_profile_verification":profile_verification,
-                "network_mode":"gateway-shaped" if applied and verified else "baseline-only",
-                "network_profile":profile,"gateway_ack":ack,
+        return {"prepared":True,"network_profile_applied":False,
+                "gateway_profile_verified":False,
+                "network_mode":"gateway-egress-only-deferred",
+                "network_profile":None,"gateway_ack":{"applied":False,"reason":"deferred_until_response_start"},
                 "trace_id":trace.id,"lease_seconds":120}
-    except Exception as exc:
-        # If a profile command partially changed the shared gateway but verification
-        # failed, attempt a verified baseline rollback before releasing the lease.
-        if gateway_apply_attempted:
-            try:
-                rollback_ack = await apply_gateway_profile({"latency_ms": 0, "jitter_ms": 0, "loss_pct": 0, "bandwidth_mbps": 0})
-                await record_event(db, trace.id, "network_profile_apply_rollback", {
-                    "failed_configured_profile": profile,
-                    "rollback_gateway_ack": rollback_ack,
-                    "rollback_verified": bool((rollback_ack.get("profile_verification") or {}).get("verified")),
-                }, participant_id=user.id)
-                await db.commit()
-            except Exception as rollback_error:
-                try:
-                    await record_event(db, trace.id, "network_profile_apply_rollback_failed", {
-                        "failed_configured_profile": profile,
-                        "rollback_error_type": type(rollback_error).__name__,
-                    }, participant_id=user.id)
-                    await db.commit()
-                except Exception:
-                    pass
+    except HTTPException:
         await redis_client.delete(prepared_key, "qoe:active_trace", "qoe:active_participant",
-                                  f"qoe:active_profile:{trace.id}")
+                                  f"qoe:active_profile:{trace.id}", f"qoe:qdisc_start:{trace.id}")
         try: await lock.release()
         except RedisError: pass
-        if "GATEWAY_FULL_DUPLEX_SHAPING_NOT_READY" in str(exc):
-            raise HTTPException(503,"Full-duplex gateway/IFB shaping is not ready; this impaired assignment was not started.")
-        if "GATEWAY_PROFILE_VERIFICATION_FAILED" in str(exc):
-            raise HTTPException(503,"The gateway accepted the commands but live tc verification did not match the requested profile; the assignment was not started.")
-        if "GATEWAY_PROFILE_NOT_APPLIED" in str(exc):
-            raise HTTPException(503,"The gateway did not acknowledge the requested network profile; the assignment was not started.")
-        raise HTTPException(503,"Unable to prepare the assigned network profile")
+        raise
+    except Exception as exc:
+        await redis_client.delete(prepared_key, "qoe:active_trace", "qoe:active_participant",
+                                  f"qoe:active_profile:{trace.id}", f"qoe:qdisc_start:{trace.id}")
+        try: await lock.release()
+        except RedisError: pass
+        raise HTTPException(503, "Unable to reserve the egress network gateway") from exc
 
 @app.post("/api/chat/stream")
 async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User=Depends(current_user)):
@@ -1754,8 +1806,10 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
         raise HTTPException(409, f"The experiment's frozen provider '{frozen_model.provider}' is no longer configured. Restore its server-side configuration; do not switch providers mid-experiment.")
     if selected_provider["model"] != frozen_model.model_id:
         raise HTTPException(409, f"The configured {frozen_model.provider} model no longer matches this experiment's frozen model ID. Restore the frozen model configuration or create a new experiment.")
-    if not selected_provider["base_url"] or not selected_provider["api_key"]:
-        raise HTTPException(503, f"The frozen {frozen_model.provider} provider endpoint or API key is unavailable. This experiment will not fall back to another provider.")
+    if not selected_provider["base_url"] or (
+        frozen_model.provider in {"gemini", "groq"} and not selected_provider["api_key"]
+    ):
+        raise HTTPException(503, f"The frozen {frozen_model.provider} provider endpoint or required API key is unavailable. This experiment will not fall back to another provider.")
     runtime_llm_config, runtime_config_source = await get_llm_runtime_config()
     llm_config, llm_config_source = effective_llm_config(
         runtime_llm_config, frozen_model.config if frozen_model else None, runtime_config_source)
@@ -1805,111 +1859,47 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
         visible_stream_duration_ms = None
         try:
             await network_lock_obj.extend(3600, replace_ttl=True)
-            active_profile_raw = await redis_client.get(f"qoe:active_profile:{trace.id}")
-            try:
-                active_profile = json.loads(active_profile_raw) if active_profile_raw else (
-                    (assignment.condition or {}).get("network_profile", {}) or {})
-            except (TypeError, json.JSONDecodeError):
-                active_profile = (assignment.condition or {}).get("network_profile", {}) or {}
-            word_delay_ms = max(35, int(active_profile.get("word_delay_ms", 0) or 0))
-            active_profile = {**active_profile, "word_delay_ms": word_delay_ms}
-            # A fresh deterministic degradation schedule starts for every AI response.
-            # latency_ms is applied independently to WAN egress and IFB ingress, so it
-            # represents the configured one-way delay in each direction.
-            dynamic_profile_steps = (
-                {"after_seconds": 0,  "name": "auto-degradation-1", "latency_ms": 30,  "jitter_ms": 8,   "loss_pct": 0.2, "bandwidth_mbps": 10.0, "word_delay_ms": 35},
-                {"after_seconds": 3,  "name": "auto-degradation-2", "latency_ms": 100, "jitter_ms": 25,  "loss_pct": 0.8, "bandwidth_mbps": 5.0,  "word_delay_ms": 90},
-                {"after_seconds": 6,  "name": "auto-degradation-3", "latency_ms": 220, "jitter_ms": 55,  "loss_pct": 1.8, "bandwidth_mbps": 2.0,  "word_delay_ms": 160},
-                {"after_seconds": 9,  "name": "auto-degradation-4", "latency_ms": 380, "jitter_ms": 95,  "loss_pct": 3.5, "bandwidth_mbps": 1.0,  "word_delay_ms": 260},
-                {"after_seconds": 12, "name": "auto-degradation-5", "latency_ms": 550, "jitter_ms": 140, "loss_pct": 5.0, "bandwidth_mbps": 0.5, "word_delay_ms": 380},
-            )
-            dynamic_profile_started = time.perf_counter()
-            dynamic_profile_index = -1
-            dynamic_profiles_enabled = await gateway_is_ready()
-            dynamic_profile_error = None
-
-            async def apply_due_dynamic_profile():
-                nonlocal active_profile, word_delay_ms, dynamic_profile_index, dynamic_profile_error
-                if not dynamic_profiles_enabled or dynamic_profile_error:
-                    return None
-                elapsed_seconds = time.perf_counter() - dynamic_profile_started
-                due_index = max(
-                    (index for index, step in enumerate(dynamic_profile_steps)
-                     if elapsed_seconds >= step["after_seconds"]),
-                    default=-1,
-                )
-                if due_index <= dynamic_profile_index:
-                    return None
-                step = dynamic_profile_steps[due_index]
-                gateway_config = {key: step[key] for key in
-                                  ("latency_ms", "jitter_ms", "loss_pct", "bandwidth_mbps")}
-                try:
-                    acknowledgement = await apply_gateway_profile(gateway_config)
-                    verification = (acknowledgement.get("profile_verification") or {}) if isinstance(acknowledgement, dict) else {}
-                    if not isinstance(acknowledgement, dict) or not acknowledgement.get("applied") or not verification.get("verified"):
-                        raise RuntimeError("DYNAMIC_GATEWAY_PROFILE_NOT_VERIFIED")
-
-                    active_profile = {
-                        **active_profile,
-                        **gateway_config,
-                        "name": step["name"],
-                        "word_delay_ms": step["word_delay_ms"],
-                        "one_way_delay_ms": step["latency_ms"],
-                        "dynamic_profile": True,
-                        "dynamic_stage": due_index + 1,
-                    }
-                    word_delay_ms = int(step["word_delay_ms"])
-                    await redis_client.set(f"qoe:active_profile:{trace.id}", json.dumps(active_profile), ex=3600)
-                    qdisc_snapshot = acknowledgement.get("qdisc_counters")
-                    if due_index == 0 and qdisc_snapshot:
-                        await redis_client.set(f"qoe:qdisc_start:{trace.id}", json.dumps(qdisc_snapshot), ex=3600)
-
-                    async with SessionLocal() as session:
-                        await record_event(session, trace.id, "network_profile_changed", {
-                            "automatic": True,
-                            "stage": due_index + 1,
-                            "elapsed_seconds": round(elapsed_seconds, 3),
-                            "profile": active_profile,
-                            "gateway_profile_verified": True,
-                            "profile_verification": verification,
-                            "gateway_ack": acknowledgement,
-                            "word_delay_semantics": "client-side word presentation pacing; not packet-level inter-arrival measurement",
-                        }, request_id, user.id)
-                        await session.commit()
-                    dynamic_profile_index = due_index
-                    if due_index == 0:
-                        return None
-                    return f"event: network_profile_update\ndata: {json.dumps({'stage': due_index + 1, 'elapsed_seconds': round(elapsed_seconds, 3), 'profile': active_profile, 'gateway_profile_verified': True})}\n\n"
-                except Exception as exc:
-                    dynamic_profile_error = type(exc).__name__
-                    async with SessionLocal() as session:
-                        await record_event(session, trace.id, "network_profile_change_failed", {
-                            "automatic": True,
-                            "stage": due_index + 1,
-                            "elapsed_seconds": round(elapsed_seconds, 3),
-                            "requested_profile": step,
-                            "error_type": dynamic_profile_error,
-                            "last_applied_profile": active_profile,
-                        }, request_id, user.id)
-                        await session.commit()
-                    return f"event: network_profile_error\ndata: {json.dumps({'stage': due_index + 1, 'error': 'Network profile change could not be verified; the last verified profile remains active.'})}\n\n"
-
-            initial_dynamic_profile_event = None
-            if dynamic_profiles_enabled:
-                initial_dynamic_profile_event = await apply_due_dynamic_profile()
-            else:
-                async with SessionLocal() as session:
-                    await record_event(session, trace.id, "dynamic_network_profile_unavailable", {
-                        "automatic": True,
-                        "reason": "full_duplex_gateway_not_ready",
-                        "note": "No automatic network impairment was applied; baseline or the previously prepared profile remains active.",
-                    }, request_id, user.id)
-                    await session.commit()
-            yield f"event: metadata\ndata: {json.dumps({'request_id':request_id,'trace_id':trace.id,'provider':provider,'model':model,'model_arm':arm,'word_delay_ms':word_delay_ms,'network_profile':active_profile,'dynamic_network_enabled':dynamic_profiles_enabled,'gateway_network_apply':(body.client_metadata or {}).get('network_preparation'),'llm_config':llm_config,'llm_config_source':llm_config_source})}\n\n"
-            if initial_dynamic_profile_event:
-                yield initial_dynamic_profile_event
-            if not dynamic_profiles_enabled:
-                yield f"event: network_profile_unavailable\ndata: {json.dumps({'reason': 'Full-duplex gateway is not ready; automatic physical network impairment is unavailable.'})}\n\n"
+            # Select one profile for this response. The Redis lease above serializes
+            # access, so GET -> apply -> SET is atomic with respect to other participants.
+            sequence_key = f"qoe:response_profile_index:{assignment.id}"
+            saved_index = await redis_client.get(sequence_key)
+            profile_index = int(saved_index or 0) % len(RESPONSE_NETWORK_PROFILES)
+            selected = RESPONSE_NETWORK_PROFILES[profile_index]
+            gateway_config = {key: selected[key] for key in
+                              ("latency_ms", "jitter_ms", "loss_pct", "bandwidth_mbps")}
+            if not await gateway_is_ready():
+                raise RuntimeError("EGRESS_GATEWAY_NOT_READY")
+            acknowledgement = await apply_gateway_profile(gateway_config)
+            profile_verification = (acknowledgement.get("profile_verification") or {}) if isinstance(acknowledgement, dict) else {}
+            if not isinstance(acknowledgement, dict) or not acknowledgement.get("applied") or not profile_verification.get("verified"):
+                raise RuntimeError("RESPONSE_NETWORK_PROFILE_NOT_VERIFIED")
+            active_profile = {**selected, **gateway_config,
+                              "sequence_index": profile_index,
+                              "sequence_number": profile_index + 1,
+                              "sequence_length": len(RESPONSE_NETWORK_PROFILES),
+                              "direction": "admin_to_participant_egress",
+                              "interface": "Ethernet (Realtek Gaming GbE Family Controller)",
+                              "profile_fixed_for_entire_response": True,
+                              "word_delay_ms": 0}
+            # Advance only after the gateway confirms the profile was applied.
+            await redis_client.set(sequence_key, str((profile_index + 1) % len(RESPONSE_NETWORK_PROFILES)))
+            await redis_client.set(f"qoe:active_profile:{trace.id}", json.dumps(active_profile), ex=3600)
+            qdisc_snapshot = acknowledgement.get("qdisc_counters")
+            if qdisc_snapshot:
+                await redis_client.set(f"qoe:qdisc_start:{trace.id}", json.dumps(qdisc_snapshot), ex=3600)
+            word_delay_ms = 0
+            dynamic_profiles_enabled = True
+            async with SessionLocal() as session:
+                await record_event(session, trace.id, "response_network_profile_applied", {
+                    "automatic": True,
+                    "profile": active_profile,
+                    "gateway_profile_verified": True,
+                    "profile_verification": profile_verification,
+                    "gateway_ack": acknowledgement,
+                    "selection_rule": "one_profile_per_response; cycle_after_each_successful_apply",
+                }, request_id, user.id)
+                await session.commit()
+            yield f"event: metadata\ndata: {json.dumps({'request_id':request_id,'trace_id':trace.id,'provider':provider,'model':model,'model_arm':arm,'word_delay_ms':0,'network_profile':active_profile,'dynamic_network_enabled':False,'gateway_network_apply':{'network_profile_applied':True,'gateway_profile_verified':True,'network_mode':'gateway-egress-only','gateway_ack':acknowledgement},'llm_config':llm_config,'llm_config_source':llm_config_source})}\n\n"
 
             queue_start = time.perf_counter()
             async with ACTIVE:
@@ -2005,8 +1995,6 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                         actual_provider = candidate["provider"]
                         actual_model = candidate["model"]
                         candidate_started = time.perf_counter()
-                        if dynamic_profile_index == 0:
-                            dynamic_profile_started = candidate_started
                         candidate_first = None
                         provider_http_diagnostic = None
                         provider_stream_diagnostic = {
@@ -2033,6 +2021,12 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                             elif model_lower.startswith("gemini-3") or ("2.5" in model_lower and "pro" in model_lower):
                                 # Gemini 3 and Gemini 2.5 Pro cannot disable reasoning; low is the lowest supported setting.
                                 payload["reasoning_effort"] = "low" if configured_effort == "none" else configured_effort
+                        elif actual_provider.lower() == "openai_compatible":
+                            payload["max_tokens"] = llm_config["max_output_tokens"]
+                            payload["temperature"] = llm_config["temperature"]
+                            payload["top_p"] = llm_config["top_p"]
+                            payload["chat_template_kwargs"] = {"enable_thinking": False}
+                            payload["stream_options"] = {"include_usage": True}
                         else:
                             payload["max_completion_tokens"] = llm_config["max_output_tokens"]
                             payload["temperature"] = llm_config["temperature"]
@@ -2103,9 +2097,6 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                                     while True:
                                         ready, _ = await asyncio.wait({pending_read}, timeout=1.0)
                                         if not ready:
-                                            profile_update_event = await apply_due_dynamic_profile()
-                                            if profile_update_event:
-                                                yield profile_update_event
                                             elapsed_ms = (time.perf_counter() - candidate_started) * 1000
                                             if first is None and elapsed_ms >= 60000:
                                                 raise RuntimeError("PROVIDER_FIRST_TOKEN_TIMEOUT")
@@ -2120,9 +2111,6 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                                             pending_read = None
                                             break
                                         pending_read = None
-                                        profile_update_event = await apply_due_dynamic_profile()
-                                        if profile_update_event:
-                                            yield profile_update_event
                                         if first is None and (time.perf_counter() - candidate_started) >= 60:
                                             raise RuntimeError("PROVIDER_FIRST_TOKEN_TIMEOUT")
 
@@ -2429,14 +2417,19 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                         "llm_config": llm_config,
                         "llm_config_source": llm_config_source,
                         "network_profile": active_profile,
-                        "gateway_network_apply": (body.client_metadata or {}).get("network_preparation"),
+                        "gateway_network_apply": {
+                            "network_profile_applied": True,
+                            "gateway_profile_verified": True,
+                            "network_mode": "gateway-egress-only",
+                            "gateway_ack": acknowledgement,
+                        },
                         "provider_parameters_applied": provider_parameters_applied,
                         "ttft_semantics": "successful_provider_attempt_start_to_first_content_excludes_admission_queue_and_failed_primary_attempts",
                         "itl_measurement": "inter-SSE-output event gaps; token-level only when provider emits one token per event",
                         "tpot_measurement": "post-first-content stream duration divided by provider completion tokens minus one",
                     }, request_id, user.id)
                     await session.commit()
-                yield f"event: completed\ndata: {json.dumps({'request_id':request_id,'trace_id':trace.id,'server_ttft_ms':provider_ttft_ms,'provider_ttft_ms':provider_ttft_ms,'total_time_to_first_output_ms':(first-start)*1000 if first else None,'queue_time_ms':queue_ms,'server_e2e_latency_ms':e2e,'provider_attempt_duration_ms':provider_attempt_duration_ms,'generation_duration_ms':provider_attempt_duration_ms,'visible_stream_duration_ms':visible_stream_duration_ms,'output_tokens_per_second':output_rate,'output_rate_semantics':'provider-reported completion tokens divided by successful provider attempt duration; may include hidden reasoning tokens in reasoning models','itl_mean_ms':itl,'tpot_ms':tpot,'output_tokens':output_tokens,'chunk_count':len(chunk_records),'response_bytes':response_bytes,'response_chars':response_chars,'finish_reason':finish_reason,'provider':actual_provider,'model':actual_model,'llm_config':llm_config,'llm_config_source':llm_config_source,'network_profile':active_profile,'gateway_network_apply':(body.client_metadata or {}).get('network_preparation'),'provider_parameters_applied':provider_parameters_applied,'itl_measurement':'inter-SSE-output event gaps; token-level only when provider emits one token per event','tpot_measurement':'post-first-content stream duration divided by provider completion tokens minus one','status':'completed'})}\n\n"
+                yield f"event: completed\ndata: {json.dumps({'request_id':request_id,'trace_id':trace.id,'server_ttft_ms':provider_ttft_ms,'provider_ttft_ms':provider_ttft_ms,'total_time_to_first_output_ms':(first-start)*1000 if first else None,'queue_time_ms':queue_ms,'server_e2e_latency_ms':e2e,'provider_attempt_duration_ms':provider_attempt_duration_ms,'generation_duration_ms':provider_attempt_duration_ms,'visible_stream_duration_ms':visible_stream_duration_ms,'output_tokens_per_second':output_rate,'output_rate_semantics':'provider-reported completion tokens divided by successful provider attempt duration; may include hidden reasoning tokens in reasoning models','itl_mean_ms':itl,'tpot_ms':tpot,'output_tokens':output_tokens,'chunk_count':len(chunk_records),'response_bytes':response_bytes,'response_chars':response_chars,'finish_reason':finish_reason,'provider':actual_provider,'model':actual_model,'llm_config':llm_config,'llm_config_source':llm_config_source,'network_profile':active_profile,'gateway_network_apply':{'network_profile_applied':True,'gateway_profile_verified':True,'network_mode':'gateway-egress-only','gateway_ack':acknowledgement},'provider_parameters_applied':provider_parameters_applied,'itl_measurement':'inter-SSE-output event gaps; token-level only when provider emits one token per event','tpot_measurement':'post-first-content stream duration divided by provider completion tokens minus one','status':'completed'})}\n\n"
         except asyncio.CancelledError:
             await _persist_failure(request_id, trace.id, user.id, "CLIENT_CANCELLED", "".join(response_parts))
             raise
@@ -2494,17 +2487,20 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                             await session.commit()
                     except Exception:
                         pass
+                drain_result = {"drained":False,"reason":"drain_check_not_completed"}
                 try:
-                    ingress_ready = bool(end_stats and (end_stats.get("qdisc_counters") or {}).get("ingress_supported"))
-                    if ingress_ready:
-                        reset_ack=await apply_gateway_profile({"latency_ms":0,"jitter_ms":0,"loss_pct":0,"bandwidth_mbps":0})
-                        event_name="network_profile_reset"
-                        reset_payload={"profile":"baseline","gateway_end_stats":end_stats,
-                            "gateway_status_error":status_error,"gateway_reset_ack":reset_ack}
-                    else:
-                        event_name="network_profile_reset_skipped"
-                        reset_payload={"profile":"baseline","reason":"full_duplex_gateway_unavailable",
-                            "gateway_end_stats":end_stats,"gateway_status_error":status_error}
+                    drain_result = await wait_for_gateway_egress_drain(timeout_seconds=6.0)
+                except Exception as drain_error:
+                    drain_result = {"drained":False,"reason":"drain_check_error",
+                                    "error_type":type(drain_error).__name__}
+                try:
+                    reset_ack=await apply_gateway_profile({"latency_ms":0,"jitter_ms":0,"loss_pct":0,"bandwidth_mbps":0})
+                    reset_verification = (reset_ack.get("profile_verification") or {}) if isinstance(reset_ack, dict) else {}
+                    event_name="network_profile_reset" if reset_verification.get("verified") else "network_profile_reset_unverified"
+                    reset_payload={"profile":"baseline","gateway_end_stats":end_stats,
+                        "gateway_status_error":status_error,"gateway_reset_ack":reset_ack,
+                        "egress_queue_drain":drain_result,
+                        "drain_semantics":"Local eth0 qdisc backlog only; not proof of participant receipt or TCP acknowledgement."}
                     async with SessionLocal() as session:
                         await record_event(session,trace.id,event_name,reset_payload,request_id,user.id)
                         await session.commit()
@@ -2775,153 +2771,9 @@ async def active_network_session(db: AsyncSession=Depends(get_db), admin: User=D
 
 
 @app.post("/api/admin/network/live-profile")
-async def update_active_network_profile(body: LiveNetworkProfileIn, db: AsyncSession=Depends(get_db),
-                                        admin: User=Depends(admin_user)):
-    """Change the shared gateway profile during a stream or between turns of an active task."""
-    limits = {"latency_ms": (0, 2000), "jitter_ms": (0, 500), "loss_pct": (0, 30),
-              "bandwidth_mbps": (0, 1000), "word_delay_ms": (0, 10000)}
-    profile = {"name": body.name, "latency_ms": body.latency_ms, "jitter_ms": body.jitter_ms,
-               "loss_pct": body.loss_pct, "bandwidth_mbps": body.bandwidth_mbps,
-               "word_delay_ms": body.word_delay_ms}
-    for key, (low, high) in limits.items():
-        if not low <= float(profile[key]) <= high:
-            raise HTTPException(422, f"{key} must be between {low} and {high}")
-    physical_impairment = any(float(profile.get(key, 0) or 0) != 0
-                              for key in ("latency_ms", "jitter_ms", "loss_pct", "bandwidth_mbps"))
-    gateway_ready = await gateway_is_ready()
-    if physical_impairment and not gateway_ready:
-        raise HTTPException(503, "Full-duplex gateway/IFB shaping is not ready. Physical network impairment was not applied.")
-
-    active_stream_trace_id = await redis_client.get("qoe:active_trace")
-    stream_lock_held = bool(await redis_client.exists("qoe:gateway-network-profile"))
-    trace_id = body.trace_id or (active_stream_trace_id if stream_lock_held else None)
-    if not trace_id:
-        candidate = (await db.scalars(
-            select(Trace).join(Assignment, Assignment.id == Trace.assignment_id)
-            .where(Assignment.status == "in_progress")
-            .order_by(Trace.started_at.desc())
-        )).first()
-        trace_id = candidate.id if candidate else None
-    if not trace_id:
-        raise HTTPException(409, "No participant task is currently in progress.")
-    trace = await db.get(Trace, trace_id)
-    if not trace:
-        raise HTTPException(404, "Active participant trace not found.")
-    assignment = await db.get(Assignment, trace.assignment_id)
-    if not assignment or assignment.status != "in_progress":
-        raise HTTPException(409, "The selected participant task is no longer in progress.")
-
-    previous_raw = await redis_client.get(f"qoe:active_profile:{trace_id}")
-    previous = json.loads(previous_raw) if previous_raw else (assignment.condition or {}).get("network_profile")
-    same_active_stream = bool(stream_lock_held and active_stream_trace_id == trace_id)
-    other_stream_active = bool(stream_lock_held and active_stream_trace_id != trace_id)
-    before = None
-    after = None
-    ack = None
-    applied_now = False
-    lock = None
-    gateway_apply_attempted = False
-
-    try:
-        if same_active_stream:
-            # The participant's stream already owns the global gateway lease.
-            if gateway_ready:
-                before = await get_gateway_status()
-                gateway_apply_attempted = True
-                ack = await apply_gateway_profile(profile)
-                after = await get_gateway_status()
-                applied_now = bool(isinstance(ack, dict) and ack.get("applied") and
-                                    (ack.get("profile_verification") or {}).get("verified"))
-                if ack.get("applied") and not applied_now:
-                    raise RuntimeError("GATEWAY_PROFILE_VERIFICATION_FAILED")
-                if physical_impairment and not applied_now:
-                    raise RuntimeError("GATEWAY_PROFILE_NOT_APPLIED")
-            else:
-                ack = {"applied": False, "reason": "word-delay-only update; takes effect on the next response"}
-        elif other_stream_active:
-            # Do not disturb another participant's in-flight response. Persist this
-            # task's profile so its next response applies it in prepare_network_profile.
-            ack = {"applied": False, "reason": "another participant stream currently owns the shared gateway",
-                   "will_apply_on_next_response": True}
-        else:
-            if gateway_ready:
-                lock = redis_client.lock("qoe:gateway-network-profile", timeout=30, blocking=False)
-                if not await lock.acquire(blocking=False):
-                    raise HTTPException(409, "The shared gateway is busy. Retry the profile change.")
-                before = await get_gateway_status()
-                gateway_apply_attempted = True
-                ack = await apply_gateway_profile(profile)
-                after = await get_gateway_status()
-                applied_now = bool(isinstance(ack, dict) and ack.get("applied") and
-                                    (ack.get("profile_verification") or {}).get("verified"))
-                if ack.get("applied") and not applied_now:
-                    raise RuntimeError("GATEWAY_PROFILE_VERIFICATION_FAILED")
-                if not applied_now:
-                    raise RuntimeError("Gateway did not acknowledge the new profile")
-            else:
-                ack = {"applied": False, "reason": "word-delay-only update; takes effect on the next response"}
-    except HTTPException:
-        raise
-    except Exception as exc:
-        if gateway_apply_attempted:
-            try:
-                rollback_profile = previous or {"latency_ms": 0, "jitter_ms": 0, "loss_pct": 0, "bandwidth_mbps": 0}
-                rollback_ack = await apply_gateway_profile(rollback_profile)
-                await record_event(db, trace.id, "network_profile_apply_rollback", {
-                    "failed_configured_profile": profile, "rollback_configured_profile": rollback_profile,
-                    "rollback_gateway_ack": rollback_ack,
-                    "rollback_verified": bool((rollback_ack.get("profile_verification") or {}).get("verified")),
-                }, participant_id=trace.participant_id)
-                await db.commit()
-            except Exception as rollback_error:
-                try:
-                    await record_event(db, trace.id, "network_profile_apply_rollback_failed", {
-                        "failed_configured_profile": profile,
-                        "rollback_error_type": type(rollback_error).__name__,
-                    }, participant_id=trace.participant_id)
-                    await db.commit()
-                except Exception:
-                    pass
-        if "GATEWAY_PROFILE_VERIFICATION_FAILED" in str(exc):
-            raise HTTPException(503, "The gateway live qdisc configuration did not match the requested profile; the change was not marked as applied.")
-        raise HTTPException(503, f"Gateway profile update failed: {type(exc).__name__}")
-    finally:
-        if lock is not None:
-            try:
-                await lock.release()
-            except RedisError:
-                pass
-
-    # Persist the selected task's new condition so the next request uses it even
-    # when this change was made between response streams.
-    condition = dict(assignment.condition or {})
-    condition["network_profile"] = profile
-    assignment.condition = condition
-    await redis_client.set(f"qoe:active_profile:{trace_id}", json.dumps(profile), ex=3600)
-    event_type = "network_profile_changed_during_stream" if same_active_stream else "network_profile_changed_during_task"
-    active_request = None
-    if same_active_stream:
-        active_request = await db.scalar(select(ChatRequest).where(
-            ChatRequest.trace_id == trace.id,
-            ChatRequest.status.in_(["queued", "running"])
-        ).order_by(ChatRequest.started_at.desc()))
-    await record_event(db, trace.id, event_type, {
-        "previous_configured_profile": previous, "new_configured_profile": profile,
-        "gateway_ack": ack, "gateway_status_before": before, "gateway_status_after": after,
-        "gateway_profile_applied": bool(isinstance(ack, dict) and ack.get("applied")),
-        "gateway_profile_verified": bool(isinstance(ack, dict) and (ack.get("profile_verification") or {}).get("verified")),
-        "network_profile_verification": (ack.get("profile_verification") or {}) if isinstance(ack, dict) else {},
-        "applied_immediately": applied_now,
-        "will_apply_on_next_response": not applied_now,
-        "word_delay_effective_on": "next_response",
-        "applied_at": utcnow().isoformat(),
-        "measurement_note": "Configured profile, gateway acknowledgement and measured network telemetry are stored separately."
-    }, request_id=active_request.id if active_request else None,
-       participant_id=trace.participant_id)
-    await db.commit()
-    return {"saved": True, "applied": applied_now, "will_apply_on_next_response": not applied_now,
-            "word_delay_effective_on": "next_response",
-            "trace_id": trace.id, "profile": profile, "gateway_ack": ack, "gateway_status": after}
+async def update_active_network_profile(admin: User = Depends(admin_user)):
+    """Legacy manual profile changes are disabled; profiles are applied by the response lifecycle."""
+    raise HTTPException(410, "Manual live profile changes are disabled. Automatic response profiles are managed by the response lifecycle.")
 
 
 @app.post("/api/admin/gateway/reset")
@@ -2954,11 +2806,11 @@ async def admin_deployment_status(admin: User=Depends(admin_user)):
         except Exception as exc:
             gateway_error = type(exc).__name__
     gateway_reachable = gateway_configured and gateway_status is not None
-    gateway_ingress_ready = bool(
-        gateway_status and (gateway_status.get("qdisc_counters") or {}).get("ingress_supported"))
-    gateway_ready = gateway_reachable and gateway_ingress_ready
-    gateway_reason = ("ready_full_duplex" if gateway_ready else
-        "ifb_ingress_unavailable" if gateway_reachable else
+    gateway_egress_ready = bool(
+        gateway_status and "eth0" in (gateway_status.get("target_interfaces") or []))
+    gateway_ready = gateway_reachable and gateway_egress_ready
+    gateway_reason = ("ready_egress_eth0" if gateway_ready else
+        "eth0_egress_not_configured" if gateway_reachable else
         "missing_control_url" if not gateway_url_configured else
         "missing_controller_credential" if not gateway_auth_configured else
         "controller_unreachable")
@@ -2969,8 +2821,9 @@ async def admin_deployment_status(admin: User=Depends(admin_user)):
         "gateway_reason": gateway_reason,
         "network_impairment_enabled": gateway_ready,
         "gateway_reachable": gateway_reachable,
-        "gateway_full_duplex_ready": gateway_ingress_ready,
-        "network_mode": "shared-app-network-namespace-gateway-full-duplex" if gateway_ready else "baseline-only",
+        "gateway_full_duplex_ready": False,
+        "gateway_egress_ready": gateway_egress_ready,
+        "network_mode": "shared-app-network-namespace-gateway-eth0-egress" if gateway_ready else "baseline-only",
         "network_scope": "single-laptop Docker/WSL2 virtual interfaces; not a physical two-NIC external gateway",
         "require_gateway": settings.require_gateway,
         "gateway_status": gateway_status,
@@ -3207,11 +3060,12 @@ async def export_study_workbook(
 
     # RESEARCH_EXPORT_NETWORK_TRACEABILITY_CORRECTIONS_V1
     _network_profile_event_types = {
-        "network_profile_applied", "baseline_only_no_gateway", "network_profile_changed",
-        "network_profile_changed_during_stream", "network_profile_changed_during_task",
-        "network_profile_change_failed", "network_profile_verification_failed",
-        "network_profile_apply_failed", "network_profile_apply_rollback",
-        "network_profile_apply_rollback_failed",
+        "response_network_profile_applied", "network_profile_applied", "baseline_only_no_gateway",
+        "network_profile_changed", "network_profile_changed_during_stream",
+        "network_profile_changed_during_task", "network_profile_change_failed",
+        "network_profile_verification_failed", "network_profile_apply_failed",
+        "network_profile_apply_rollback", "network_profile_apply_rollback_failed",
+        "network_profile_reset", "network_profile_reset_unverified", "network_profile_reset_failed",
     }
 
     def _network_profile_event_state(profile_events, fallback_config=None):
@@ -3240,7 +3094,10 @@ async def export_study_workbook(
             configured = fallback_config if isinstance(fallback_config, dict) else {}
 
         def ack_of(payload):
-            ack = payload.get("gateway_ack") or payload.get("rollback_gateway_ack")
+            # Reset acknowledgements report the gateway's return to baseline. Keep
+            # this separate from apply/rollback acknowledgements in the raw payload.
+            ack = (payload.get("gateway_reset_ack") or payload.get("gateway_ack")
+                   or payload.get("rollback_gateway_ack"))
             return ack if isinstance(ack, dict) else {}
 
         ack_event = next((item for item in reversed(ordered)
@@ -3266,8 +3123,16 @@ async def export_study_workbook(
                               or payload_of(item).get("network_profile_applied") is True), None)
         applied_payload = payload_of(applied_event)
         applied_ack = ack_of(applied_payload)
+        is_reset_event = bool(applied_event and applied_event.event_type in {
+            "network_profile_reset", "network_profile_reset_unverified"
+        })
         applied_profile = (applied_ack.get("profile") or applied_payload.get("applied_profile") or
                            (applied_payload.get("profile") if applied_payload.get("event_type") == "network_profile_applied" else {}) or {})
+        if is_reset_event and not isinstance(applied_profile, dict):
+            applied_profile = {"name": "baseline", "latency_ms": 0, "jitter_ms": 0,
+                               "loss_pct": 0, "bandwidth_mbps": 0, "word_delay_ms": 0}
+        elif is_reset_event and isinstance(applied_profile, dict):
+            applied_profile = {"name": "baseline", **applied_profile}
 
         gateway_applied = None
         if ack_event is not None:
@@ -3513,7 +3378,7 @@ async def export_study_workbook(
         network_sheet.append([payload.get(k) for k in network_fields])
     participant_network_sheet = wb.create_sheet("Participant Network Raw")
     participant_network_sheet.append(["sample_id", "session_id", "experiment_id", "participant_code",
-        "assignment_id", "trace_id", "request_id", "sampled_at_utc", "received_at_utc",
+        "assignment_id", "trace_id", "request_id", "source", "sampled_at_utc", "received_at_utc",
         "client_monotonic_ms", "clock_offset_ms_server_minus_client", "clock_uncertainty_ms",
         "clock_sync_source", "sample_payload_json"])
     participant_sample_query = select(ParticipantNetworkSample, User.participant_code).join(
@@ -3531,7 +3396,7 @@ async def export_study_workbook(
         clock = sample_payload.get("clock_sync") or {}
         participant_network_sheet.append([
             sample_row.id, sample_row.session_id, sample_row.experiment_id, participant_code or "UNKNOWN",
-            sample_row.assignment_id, sample_row.trace_id, sample_row.request_id,
+            sample_row.assignment_id, sample_row.trace_id, sample_row.request_id, sample_row.source,
             sample_row.sampled_at.isoformat() if sample_row.sampled_at else None,
             sample_row.received_at.isoformat() if sample_row.received_at else None,
             sample_payload.get("client_monotonic_ms"), clock.get("offset_ms_server_minus_client"),
@@ -3540,10 +3405,11 @@ async def export_study_workbook(
         ])
 
     # RESEARCH_EXPORT_NETWORK_TRACEABILITY_V1
-    _profile_event_types = {"network_profile_applied", "baseline_only_no_gateway", "network_profile_changed",
-        "network_profile_changed_during_stream", "network_profile_changed_during_task", "network_profile_change_failed",
-        "network_profile_verification_failed", "network_profile_apply_failed", "network_profile_apply_rollback",
-        "network_profile_apply_rollback_failed"}
+    _profile_event_types = {"response_network_profile_applied", "network_profile_applied", "baseline_only_no_gateway",
+        "network_profile_changed", "network_profile_changed_during_stream", "network_profile_changed_during_task",
+        "network_profile_change_failed", "network_profile_verification_failed", "network_profile_apply_failed",
+        "network_profile_apply_rollback", "network_profile_apply_rollback_failed",
+        "network_profile_reset", "network_profile_reset_unverified", "network_profile_reset_failed"}
     _history_headers = ["record_source","event_type","event_id","occurred_at_utc","participant_code",
         "experiment_id","assignment_id","task_id","trace_id","request_id",
         "configured_profile_name","configured_latency_ms","configured_jitter_ms","configured_packet_loss_pct",
@@ -3590,19 +3456,23 @@ async def export_study_workbook(
     for _e in events:
         _p = _e.payload or {}
         if not ((_e.event_type or "").startswith("network_profile") or
-                (_e.event_type or "").startswith("network_qdisc") or _e.event_type == "baseline_only_no_gateway"):
+                (_e.event_type or "").startswith("network_qdisc") or
+                _e.event_type in {"baseline_only_no_gateway", "response_network_profile_applied"}):
             continue
         _c = (_p.get("new_configured_profile") or _p.get("configured_network_profile") or
-              _p.get("network_profile") or _p.get("configured_profile") or _p.get("requested_profile") or _p.get("profile") or {})
+              _p.get("network_profile") or _p.get("configured_profile") or _p.get("requested_profile") or
+              (_p.get("profile") if _e.event_type == "network_profile_applied" else {}) or {})
         _c = _c if isinstance(_c, dict) else {}
         _prev = _p.get("previous_configured_profile") or _p.get("failed_configured_profile") or {}
         _prev = _prev if isinstance(_prev, dict) else {}
-        _ack = _p.get("gateway_ack") or _p.get("rollback_gateway_ack") or {}
+        _ack = (_p.get("gateway_reset_ack") or _p.get("gateway_ack") or _p.get("rollback_gateway_ack") or {})
         _ack = _ack if isinstance(_ack, dict) else {}
         _v = _p.get("network_profile_verification") or _p.get("profile_verification") or _ack.get("profile_verification") or {}
         _v = _v if isinstance(_v, dict) else {}
         if _ack.get("applied") is True or _p.get("gateway_profile_applied") is True or _p.get("network_profile_applied") is True:
             _ap = _ack.get("profile") or _p.get("applied_profile") or {}
+            if _e.event_type in {"network_profile_reset", "network_profile_reset_unverified"} and isinstance(_ap, dict):
+                _ap = {"name": "baseline", **_ap}
         else:
             _ap = _p.get("last_applied_profile") or _p.get("applied_profile") or {}
         _ap = _ap if isinstance(_ap, dict) else {}
@@ -3661,7 +3531,10 @@ async def export_study_workbook(
         "tcp_upload_baseline_mbps","tcp_download_baseline_mbps","udp_jitter_baseline_ms",
         "udp_packet_loss_baseline_pct","udp_throughput_baseline_mbps","tcp_upload_near_end_mbps",
         "tcp_download_near_end_mbps","udp_jitter_near_end_ms","udp_packet_loss_near_end_pct",
-        "udp_throughput_near_end_mbps","payload_json"]
+        "udp_throughput_near_end_mbps","sample_source","physical_lan_iperf3_json",
+        "physical_lan_tcp_upload_mbps","physical_lan_tcp_download_mbps",
+        "physical_lan_udp_upload_jitter_ms","physical_lan_udp_upload_packet_loss_pct",
+        "physical_lan_udp_download_jitter_ms","physical_lan_udp_download_packet_loss_pct","payload_json"]
     _participant_net_sheet = wb.create_sheet("Participant Network Measurements")
     _participant_net_sheet.append(_participant_net_headers)
     for _s, _pc in participant_sample_rows:
@@ -3692,6 +3565,13 @@ async def export_study_workbook(
         _down = _tests.get("tcp_download") or {}
         _udp = _tests.get("udp") or {}
         _end = (_sp.get("active_tests_near_end") or {}).get("iperf3") or {}
+        _lan_batch = _sp.get("physical_lan_iperf3_samples") or []
+        _lan_latest = (_lan_batch[-1].get("measurement") or {}) if _lan_batch else {}
+        _lan_tests = _lan_latest.get("tests") or {}
+        _lan_tcp_up = _lan_tests.get("tcp_upload") or {}
+        _lan_tcp_down = _lan_tests.get("tcp_download") or {}
+        _lan_udp_up = _lan_tests.get("udp_upload") or {}
+        _lan_udp_down = _lan_tests.get("udp_download") or {}
         _eup = _end.get("tcp_upload") or {}
         _edown = _end.get("tcp_download") or {}
         _eudp = _end.get("udp") or {}
@@ -3754,6 +3634,14 @@ async def export_study_workbook(
             "tcp_upload_near_end_mbps":_eup.get("throughput_mbps"),"tcp_download_near_end_mbps":_edown.get("throughput_mbps"),
             "udp_jitter_near_end_ms":_eudp.get("jitter_ms"),"udp_packet_loss_near_end_pct":_eudp.get("packet_loss_pct"),
             "udp_throughput_near_end_mbps":_eudp.get("throughput_mbps"),
+            "sample_source":_s.source,
+            "physical_lan_iperf3_json":json.dumps(_lan_batch,ensure_ascii=False,default=str),
+            "physical_lan_tcp_upload_mbps":_lan_tcp_up.get("throughput_mbps"),
+            "physical_lan_tcp_download_mbps":_lan_tcp_down.get("throughput_mbps"),
+            "physical_lan_udp_upload_jitter_ms":_lan_udp_up.get("jitter_ms"),
+            "physical_lan_udp_upload_packet_loss_pct":_lan_udp_up.get("packet_loss_pct"),
+            "physical_lan_udp_download_jitter_ms":_lan_udp_down.get("jitter_ms"),
+            "physical_lan_udp_download_packet_loss_pct":_lan_udp_down.get("packet_loss_pct"),
             "payload_json":json.dumps(_sp,ensure_ascii=False,default=str)}
         _participant_net_sheet.append([_vals.get(_field) for _field in _participant_net_headers])
 
@@ -3800,7 +3688,7 @@ async def export_study_workbook(
     manifest.append(["network_configuration_history_rows", len(_history_rows)])
     manifest.append(["participant_network_measurements_rows", len(participant_sample_rows)])
     manifest.append(["network_configuration_semantics", "Assignment rows are configured conditions. Event rows record profile changes, gateway acknowledgements, application/verification outcomes, failures, rollback and qdisc measurements. Configured values do not prove application."])
-    manifest.append(["participant_network_measurement_semantics", "Rows are participant-attributed agent samples. An empty sheet means no sample rows matched the export scope; it does not mean measurements were zero."])
+    manifest.append(["participant_network_measurement_semantics", "Rows are participant-attributed agent samples. HP-to-ASUS physical-LAN iPerf3 results are nested in physical_lan_iperf3_samples and expanded in Participant Network Measurements. An empty sheet means no sample rows matched the export scope; it does not mean measurements were zero."])
     manifest.append(["clock_synchronization", "Browser and Windows-agent clocks are compared with authenticated API UTC four-timestamp exchanges. Monotonic clocks are used for within-machine durations. Half the residual round-trip time is treated as a conservative upper bound on offset error under non-negative network transit times; path asymmetry is not measured, so one-way delay is not directly established."])
     manifest.append(["iperf3_probe_scope", "Global idle-baseline probes; skipped during active participant streams. Request-specific qdisc deltas and applied network profiles are in Requests and Event Ledger sheets."])
     manifest.append(["network_analytics_session_started_at", network_session_started_at.isoformat() if network_session_started_at else "all retained probe samples"])
@@ -3980,7 +3868,7 @@ async def export_study_workbook(
         "Model Provenance": ("One row per model snapshot/provenance record included by the experiment filter.", "ModelSnapshot database records"),
         "Experiment Instructions": ("Stored experiment instructions, split into numbered text parts when needed.", "Experiment configuration database record"),
         "Network Measurements": ("One row per retained iperf3_network_probe event after the network analytics start time.", "iperf3 network probe event payloads"),
-        "Participant Network Raw": ("One row per participant network sample matching the selected experiment/task filters.", "Participant network agent sample records and their JSON payloads"),
+        "Participant Network Raw": ("One row per participant network sample matching the selected experiment/task filters, including HP-originated physical-LAN iPerf3 summaries relayed by the authenticated ASUS agent.", "ParticipantNetworkSample records and complete JSON payloads"),
         "Data Dictionary": ("Definitions supplied by the workbook exporter for key measurement concepts and interpretation cautions.", "Research workbook export definitions"),
         "Export Manifest": ("Export filters, row counts, timestamps, and scope notes for this workbook.", "Research workbook export process"),
     }
@@ -4492,17 +4380,21 @@ async def export_requests(db: AsyncSession=Depends(get_db), admin: User=Depends(
         queued_payload=payloads.get("request_queued",{})
         client_metrics=(payloads.get("participant_stream_completed",{}) or {}).get("client_metrics",{})
         profile=queued_payload.get("network_profile") or ((assignment.condition or {}).get("network_profile",{}) if assignment else {})
-        _profile_event_types = {"network_profile_applied", "baseline_only_no_gateway", "network_profile_changed",
-            "network_profile_changed_during_stream", "network_profile_changed_during_task", "network_profile_change_failed",
-            "network_profile_verification_failed", "network_profile_apply_failed", "network_profile_apply_rollback",
-            "network_profile_apply_rollback_failed"}
+        # Request-level columns describe the response's applied profile, not the
+        # subsequent cleanup/reset event. Reset transitions remain in the full
+        # Network Configuration History and participant sample state reconstruction.
+        _profile_event_types = {"response_network_profile_applied", "network_profile_applied", "baseline_only_no_gateway",
+            "network_profile_changed", "network_profile_changed_during_stream", "network_profile_changed_during_task",
+            "network_profile_change_failed", "network_profile_verification_failed", "network_profile_apply_failed",
+            "network_profile_apply_rollback", "network_profile_apply_rollback_failed"}
         _profile_events = [e for e in events if e.trace_id == r.trace_id and e.event_type in _profile_event_types
             and ((e.occurred_at and r.started_at and e.occurred_at <= r.started_at) or e.request_id == r.id)]
         _profile_events.sort(key=lambda e: e.occurred_at.isoformat() if e.occurred_at else "")
         _qdisc_start_snapshot = None
         for _event in reversed(_profile_events):
             _event_payload = _event.payload if isinstance(_event.payload, dict) else {}
-            _event_ack = _event_payload.get("gateway_ack") or _event_payload.get("rollback_gateway_ack") or {}
+            _event_ack = (_event_payload.get("gateway_reset_ack") or _event_payload.get("gateway_ack")
+                          or _event_payload.get("rollback_gateway_ack") or {})
             _event_ack = _event_ack if isinstance(_event_ack, dict) else {}
             _snapshot = _event_payload.get("qdisc_start_snapshot") or _event_ack.get("qdisc_counters")
             if _snapshot:
@@ -4510,7 +4402,8 @@ async def export_requests(db: AsyncSession=Depends(get_db), admin: User=Depends(
                 break
         _latest_profile_event = _profile_events[-1] if _profile_events else None
         _profile_event_payload = (_latest_profile_event.payload or {}) if _latest_profile_event else {}
-        _gateway_ack = _profile_event_payload.get("gateway_ack") or _profile_event_payload.get("rollback_gateway_ack") or {}
+        _gateway_ack = (_profile_event_payload.get("gateway_reset_ack") or _profile_event_payload.get("gateway_ack")
+                        or _profile_event_payload.get("rollback_gateway_ack") or {})
         _verification = (_profile_event_payload.get("network_profile_verification") or
                          _profile_event_payload.get("profile_verification") or _gateway_ack.get("profile_verification") or {})
         _applied_profile = _gateway_ack.get("profile") or _profile_event_payload.get("applied_profile") or {}

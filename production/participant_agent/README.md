@@ -1,34 +1,41 @@
-# Windows participant network measurement agent
+# Windows participant network agent — direct Ethernet build
 
-This is a PowerShell agent for a participant's own Windows computer. It pairs to one participant experiment session and uploads measurements to the research platform over HTTPS.
+This agent is part of the LLM-QoE-Lab two-laptop experiment.
+
+## Fixed topology
+
+- HP OMEN API/controller: `192.168.50.2`
+- ASUS TUF physical Ethernet: `192.168.50.1`
+- ASUS iPerf3 server: `192.168.50.1:5201`
+- ASUS relay: `192.168.50.1:5202`
+- HP iPerf3 client binds to `192.168.50.2`
+- Wi-Fi, Tailscale, Docker bridges and virtual adapters are not used for experiment traffic.
+
+## Session lifecycle
+
+1. The backend creates the authoritative 10-minute `ParticipantExperimentSession`.
+2. The one-time pairing code is valid for five minutes only to complete pairing. It is not the experiment deadline.
+3. The paired network-agent JWT expires at the backend session deadline.
+4. After the ASUS iPerf3 listener and LAN relay are ready, the agent arms the HP controller using the backend's exact `started_at` and `expires_at`.
+5. The agent polls the backend's authenticated session-control endpoint. When every assignment for this participant and experiment is `completed`, it uploads a final sample and requests an early stop.
+6. If the backend session expires, consent is invalidated, or the participant agent stops, the agent notifies the HP controller when possible.
+7. The HP controller independently enforces the 10-minute deadline, automatically restarts SoftPerfect's 55-second trial sessions, and verifies that the engine is idle after stopping.
 
 ## Measurements
 
-- Every 5 seconds: active physical network adapters, default-route adapter, adapter link speed, cumulative sent/received bytes and packets, byte-counter-derived RX/TX traffic rates, interface errors and drops. Traffic-rate intervals use Windows Stopwatch monotonic time, not wall-clock subtraction.
-- Every sample: a Windows Stopwatch monotonic timestamp, alongside the UTC wall-clock sample timestamp.
-- At startup and every 60 seconds: five authenticated API clock exchanges. The agent stores the best server/client UTC offset estimate, round-trip time and uncertainty estimate with each network sample. Half the residual round-trip time is a conservative upper bound under non-negative network transit times; path asymmetry is not measured.
-- Wi-Fi when Windows exposes it: signal percentage, channel, radio type, frequency band, receive PHY rate and transmit PHY rate. SSID, BSSID, MAC addresses, local IP addresses, browsing history, prompts and packet contents are not collected.
-- Every 30 seconds: a five-packet ICMP burst to the research platform host. The sample contains mean/min/max RTT, RTT standard deviation, mean absolute consecutive RTT delta and ICMP probe loss. ICMP loss may reflect firewall/host filtering; it is not automatically application packet loss. The RTT-delta statistic is not UDP jitter.
-- At session start and near session end, if a dedicated participant-reachable iPerf3 server is configured and `iperf3.exe` is installed: three-second TCP upload, TCP download (reverse mode) and UDP measurements. UDP results include iPerf3 jitter, packet loss and throughput. These tests are not continuously run during LLM interaction.
+- ASUS physical Ethernet adapter counters are sampled every five seconds.
+- ICMP bursts are sampled every 30 seconds.
+- Clock synchronization uses the backend's authenticated clock endpoint.
+- HP runs iPerf3 TCP upload, TCP reverse/download, and UDP tests at session start and near the session end. On early completion, a final batch is requested when enough time remains; it is skipped when fewer than about 40 seconds remain and no batch is already running, so the 10-minute stop is not delayed. Results are relayed to ASUS and uploaded with the next network sample.
+- Missing or failed measurements are represented as unavailable; they are not converted to zero.
 
-## Interpretation
+## Start
 
-- Adapter link speed is the negotiated local link rate, not internet bandwidth.
-- RX/TX traffic rates are observed interface traffic, not available capacity.
-- TCP upload/download throughput is achieved throughput to the configured iPerf3 target.
-- ICMP RTT and RTT variation are ICMP path measurements.
-- UDP jitter and loss are only populated by the iPerf3 UDP test.
-- The agent never claims a missing measurement is zero. If iPerf3 is not configured or installed, the payload records an explicit unavailable reason.
-
-## Run
-
-The participant must have a current one-time pairing code from the experiment page. Extract the downloaded ZIP, open PowerShell in the extracted directory, and run:
+On ASUS, run PowerShell as Administrator:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass
-.\nun_agent.ps1 -Server "https://YOUR-RESEARCH-PLATFORM-DOMAIN"
+.\production\experiment-tools\scripts\START-ASUS-PARTICIPANT.ps1
 ```
 
-Enter the one-time code when prompted. Keep the PowerShell window running for the 10-minute experiment session. The agent stops when the session token expires or the participant presses Ctrl+C.
-
-The agent requires Windows PowerShell 5.1 or PowerShell 7 with the built-in NetTCPIP/NetAdapter cmdlets. No Python installation or third-party PowerShell module is required. Active iPerf3 measurements additionally require `iperf3.exe` on PATH and a participant-reachable iPerf3 server.
+Enter the one-time pairing code when prompted. Keep the window open until the agent reports that the session has ended.

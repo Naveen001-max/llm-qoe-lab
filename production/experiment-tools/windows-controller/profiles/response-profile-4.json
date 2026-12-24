@@ -1,0 +1,25 @@
+{
+  "seed": 42,
+  "rules": [
+    {
+      "name": "HP-to-ASUS-physical-ethernet-only",
+      "match": {
+        "direction": "out",
+        "destination": "192.168.50.1",
+        "ip_version": 4,
+        "interface": 3
+      },
+      "outbound": {
+        "delay_ms": 380,
+        "jitter": {
+          "dist": "normal",
+          "sd_ms": 95
+        },
+        "loss": {
+          "percent": 3.5
+        },
+        "rate_bps": 1000000
+      }
+    }
+  ]
+}

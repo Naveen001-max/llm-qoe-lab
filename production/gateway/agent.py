@@ -1,8 +1,4 @@
-"""Authenticated tc/netem controller for the shared app network namespace.
-
-The local single-laptop profile shapes both egress and ingress on frontend and inference interfaces.
-IFB ingress shaping is required before a profile is reported as full-duplex experiment-ready.
-"""
+"""Authenticated tc/netem controller for Admin-to-Participant eth0 egress shaping."""
 import os, hmac, subprocess, re
 from pathlib import Path
 from contextlib import asynccontextmanager
@@ -43,8 +39,13 @@ def parse_qdisc_counters(device):
             if current is not None: rows.append(current)
             kind,handle,placement=m.groups()
             current={"device":device,"kind":kind,"handle":handle+":","placement":placement,
-                "bytes":0,"packets":0,"dropped":0,"overlimits":0,"requeues":0}
+                "bytes":0,"packets":0,"dropped":0,"overlimits":0,"requeues":0,
+                "backlog_bytes":None,"backlog_packets":None}
             continue
+        backlog_match=re.search(r"backlog\s+(\d+)b\s+(\d+)p",line)
+        if backlog_match and current is not None:
+            current["backlog_bytes"]=int(backlog_match.group(1))
+            current["backlog_packets"]=int(backlog_match.group(2))
         m=sent_re.search(line)
         if m and current is not None:
             current.update(dict(zip(("bytes","packets","dropped","overlimits","requeues"),map(int,m.groups()))))

@@ -41,15 +41,17 @@ services:
       dockerfile: Dockerfile
     cap_add: [NET_ADMIN, NET_RAW]
     environment:
-      QOE_GATEWAY_TOKEN_FILE: /run/gateway-token/token
-      QOE_TC_INTERFACES: eth0,eth2
+      QOE_GATEWAY_TOKEN_FILE: ""
+      QOE_TC_INTERFACES: eth0
       QOE_IFB_PREFIX: qoeifb
-      QOE_ENABLE_IFB: "true"
+      QOE_ENABLE_IFB: "false"
     volumes:
       - gatewaytoken:/run/gateway-token
       - ./calibration/results:/results
     ports:
-      - "127.0.0.1:8088:80"
+      - "0.0.0.0:8088:80"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     networks:
       frontend:
         aliases: [web]
@@ -76,9 +78,9 @@ services:
       DATABASE_URL: ${DATABASE_URL}
       REDIS_URL: ${REDIS_URL}
       JSONL_DIR: /var/lib/llm-qoe/events
-      GATEWAY_CONTROL_URL: http://127.0.0.1:8090
-      GATEWAY_TOKEN: ""
-      GATEWAY_TOKEN_FILE: /run/gateway-token/token
+      GATEWAY_CONTROL_URL: http://host.docker.internal:8091
+      GATEWAY_TOKEN: ${QOE_WINDOWS_AGENT_TOKEN:?set QOE_WINDOWS_AGENT_TOKEN in .env.production}
+      GATEWAY_TOKEN_FILE: ""
       GATEWAY_CA_BUNDLE: ""
       INFERENCE_CA_BUNDLE: ""
       IPERF3_SERVER_HOST: ${IPERF3_SERVER_HOST:-iperf3-server}
@@ -179,3 +181,8 @@ networks:
   backend:
     internal: true
   inference: {}
+
+
+
+
+

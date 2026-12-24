@@ -1,7 +1,13 @@
-﻿param(
+﻿﻿param(
     [Parameter(Mandatory = $true)][string]$Server,
     [Parameter(Mandatory = $false)][string]$PairCode,
-    [Parameter(Mandatory = $false)][ValidateRange(2,30)][int]$IntervalSeconds = 5
+    [Parameter(Mandatory = $false)][ValidateRange(2,30)][int]$IntervalSeconds = 5,
+    [Parameter(Mandatory = $false)][string]$LanRelayBindAddress = "192.168.50.1",
+    [Parameter(Mandatory = $false)][ValidateRange(1024,65535)][int]$LanRelayPort = 5202,
+    [Parameter(Mandatory = $false)][string]$LanRelayAllowedPeer = "192.168.50.2",
+    [Parameter(Mandatory = $false)][string]$Iperf3Path = "iperf3.exe",
+    [Parameter(Mandatory = $false)][ValidateRange(1024,65535)][int]$Iperf3Port = 5201,
+    [Parameter(Mandatory = $false)][string]$ControllerUrl = "http://192.168.50.2:8091"
 )
 
 $ErrorActionPreference = "Stop"
@@ -18,62 +24,41 @@ if (-not [Uri]::TryCreate($Server, [UriKind]::Absolute, [ref]$ParsedServer) -or
     throw "Invalid server address. Use localhost:8088 or an HTTP/HTTPS URL."
 }
 $BaseUrl = $Server.TrimEnd("/")
+$ControllerUrl = $ControllerUrl.TrimEnd("/")
+if ($ControllerUrl -ne "http://192.168.50.2:8091") {
+    throw "The controller endpoint is locked to the HP direct-Ethernet address http://192.168.50.2:8091."
+}
+if ($ParsedServer.DnsSafeHost -ne "192.168.50.2") {
+    throw "Direct-Ethernet-only mode requires the participant API URL to use HP Ethernet IP 192.168.50.2 (for example http://192.168.50.2:8088). Wi-Fi, localhost and Tailscale addresses are not permitted."
+}
+if ($LanRelayBindAddress -ne "192.168.50.1" -or $LanRelayAllowedPeer -ne "192.168.50.2" -or $Iperf3Port -ne 5201 -or $LanRelayPort -ne 5202) {
+    throw "This experiment build is locked to ASUS 192.168.50.1:5201/5202 and HP 192.168.50.2. Do not override these endpoints."
+}
+
+function Get-RequiredDirectEthernetAdapter([string]$Address) {
+    $ip = @(Get-NetIPAddress -AddressFamily IPv4 -IPAddress $Address -ErrorAction SilentlyContinue |
+        Where-Object { $_.IPAddress -eq $Address }) | Select-Object -First 1
+    if ($null -eq $ip) { throw "Required direct-Ethernet IPv4 address $Address is not assigned on this computer." }
+    $adapter = Get-NetAdapter -InterfaceIndex $ip.InterfaceIndex -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $adapter -or $adapter.Status -ne "Up" -or -not $adapter.HardwareInterface) {
+        throw "The adapter carrying $Address is not an active physical network adapter."
+    }
+    if ($adapter.Name -match "Wi-?Fi|Wireless|WLAN" -or $adapter.InterfaceDescription -match "Wireless|802\.11") {
+        throw "The address $Address is assigned to a Wi-Fi adapter. Direct Ethernet is required; no fallback is allowed."
+    }
+    return $adapter
+}
+
+$DirectEthernetAdapter = Get-RequiredDirectEthernetAdapter $LanRelayBindAddress
+$apiRoute = Find-NetRoute -RemoteIPAddress "192.168.50.2" -ErrorAction Stop | Select-Object -First 1
+if ($null -eq $apiRoute -or $apiRoute.InterfaceIndex -ne $DirectEthernetAdapter.ifIndex) {
+    throw "Windows routing to HP 192.168.50.2 does not select the ASUS direct-Ethernet adapter carrying $LanRelayBindAddress. Remove competing routes or disable the competing adapter before the experiment."
+}
 if ([string]::IsNullOrWhiteSpace($PairCode)) {
     $PairCode = Read-Host "Enter the one-time participant pairing code"
 }
 if ([string]::IsNullOrWhiteSpace($PairCode)) {
     throw "A one-time pairing code is required."
-}
-
-function Convert-ToNumber($Value) {
-    if ([string]::IsNullOrWhiteSpace([string]$Value)) { return $null }
-    $match = [regex]::Match(([string]$Value).Replace(",", "."), "-?\d+(?:\.\d+)?")
-    if ($match.Success) { return [double]$match.Value }
-    return $null
-}
-
-function Get-NetshField([string]$Text, [string]$Label) {
-    $pattern = "(?im)^\s*" + [regex]::Escape($Label) + "\s*:\s*(.*?)\s*$"
-    $match = [regex]::Match($Text, $pattern)
-    if ($match.Success) { return $match.Groups[1].Value.Trim() }
-    return $null
-}
-
-function Get-WifiDiagnostics {
-    try {
-        $text = (& netsh.exe wlan show interfaces 2>$null | Out-String)
-        if ([string]::IsNullOrWhiteSpace($text)) {
-            return [ordered]@{ available = $false; reason = "netsh_wlan_unavailable"; ssid_collected = $false; bssid_collected = $false }
-        }
-        $signal = Convert-ToNumber (Get-NetshField $text "Signal")
-        $channel = Convert-ToNumber (Get-NetshField $text "Channel")
-        $rx = Convert-ToNumber (Get-NetshField $text "Receive rate (Mbps)")
-        $tx = Convert-ToNumber (Get-NetshField $text "Transmit rate (Mbps)")
-        $band = Get-NetshField $text "Band"
-        if ($band -match "2\.4") { $band = "2.4GHz" }
-        elseif ($band -match "5") { $band = "5GHz" }
-        elseif ($band -match "6") { $band = "6GHz" }
-        elseif ($channel -ge 32 -and $channel -le 177) { $band = "5GHz" }
-        else { $band = $null }
-
-        $radioType = Get-NetshField $text "Radio type"
-        $channelValue = $null
-        if ($null -ne $channel) { $channelValue = [int]$channel }
-        return [ordered]@{
-            available = $true
-            signal_percent = $signal
-            radio_type = $radioType
-            channel = $channelValue
-            frequency_band = $band
-            receive_rate_mbps = $rx
-            transmit_rate_mbps = $tx
-            measurement_source = "netsh wlan show interfaces"
-            ssid_collected = $false
-            bssid_collected = $false
-        }
-    } catch {
-        return [ordered]@{ available = $false; reason = "wlan_query_failed"; ssid_collected = $false; bssid_collected = $false }
-    }
 }
 
 function Get-LongProperty($Object, [string]$Name) {
@@ -93,92 +78,54 @@ function Convert-LinkSpeedToMbps([string]$Value) {
 $PreviousCounters = @{}
 function Get-InterfaceSnapshot {
     $nowMonoMs = [System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency
-    $route = Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue |
-        Sort-Object RouteMetric | Select-Object -First 1
-    $defaultAdapter = $null
-    if ($null -ne $route) {
-        $defaultAdapter = Get-NetAdapter -InterfaceIndex $route.InterfaceIndex -ErrorAction SilentlyContinue |
-            Select-Object -First 1
+    $adapter = Get-RequiredDirectEthernetAdapter $LanRelayBindAddress
+    $counter = Get-NetAdapterStatistics -Name $adapter.Name -ErrorAction Stop
+    $sent = Get-LongProperty $counter "SentBytes"
+    $received = Get-LongProperty $counter "ReceivedBytes"
+    $previous = $PreviousCounters[$adapter.Name]
+    $sentDelta = $null
+    $receivedDelta = $null
+    $txRate = $null
+    $rxRate = $null
+    if ($null -ne $previous) {
+        $elapsed = [math]::Max(0.001, ($nowMonoMs - $previous.AtMonoMs) / 1000.0)
+        $sentDelta = [math]::Max(0, $sent - $previous.Sent)
+        $receivedDelta = [math]::Max(0, $received - $previous.Received)
+        $txRate = [math]::Round(($sentDelta * 8 / $elapsed / 1000000), 4)
+        $rxRate = [math]::Round(($receivedDelta * 8 / $elapsed / 1000000), 4)
     }
-
-    $adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue |
-        Where-Object { $_.Status -eq "Up" -and $_.Name -notmatch "Loopback" })
-    $interfaceRows = @()
-    foreach ($adapter in $adapters) {
-        try {
-            $counter = Get-NetAdapterStatistics -Name $adapter.Name -ErrorAction Stop
-            $sent = Get-LongProperty $counter "SentBytes"
-            $received = Get-LongProperty $counter "ReceivedBytes"
-            $previous = $PreviousCounters[$adapter.Name]
-            $sentDelta = $null
-            $receivedDelta = $null
-            $txRate = $null
-            $rxRate = $null
-            if ($null -ne $previous) {
-                $elapsed = [math]::Max(0.001, ($nowMonoMs - $previous.AtMonoMs) / 1000.0)
-                $sentDelta = [math]::Max(0, $sent - $previous.Sent)
-                $receivedDelta = [math]::Max(0, $received - $previous.Received)
-                $txRate = [math]::Round(($sentDelta * 8 / $elapsed / 1000000), 4)
-                $rxRate = [math]::Round(($receivedDelta * 8 / $elapsed / 1000000), 4)
-            }
-            $PreviousCounters[$adapter.Name] = @{ AtMonoMs = $nowMonoMs; Sent = $sent; Received = $received }
-
-            $interfaceType = "other"
-            if ($adapter.Name -match "Wi-?Fi|Wireless|WLAN" -or $adapter.InterfaceDescription -match "Wireless|802\.11") {
-                $interfaceType = "wifi"
-            } elseif ($adapter.Name -match "Ethernet" -or $adapter.InterfaceDescription -match "Ethernet|Gigabit") {
-                $interfaceType = "ethernet"
-            }
-
-            $interfaceRows += [pscustomobject][ordered]@{
-                name = $adapter.Name
-                interface_type = $interfaceType
-                is_up = $true
-                hardware_interface = [bool]$adapter.HardwareInterface
-                link_speed_mbps = (Convert-LinkSpeedToMbps ([string]$adapter.LinkSpeed))
-                link_speed_reported = [string]$adapter.LinkSpeed
-                mtu = $adapter.MtuSize
-                bytes_sent_total = $sent
-                bytes_received_total = $received
-                bytes_sent_delta = $sentDelta
-                bytes_received_delta = $receivedDelta
-                tx_traffic_rate_mbps = $txRate
-                rx_traffic_rate_mbps = $rxRate
-                packets_sent = (Get-LongProperty $counter "SentUnicastPackets")
-                packets_received = (Get-LongProperty $counter "ReceivedUnicastPackets")
-                errors_in = (Get-LongProperty $counter "ReceivedPacketErrors")
-                errors_out = (Get-LongProperty $counter "OutboundPacketErrors")
-                drops_in = (Get-LongProperty $counter "ReceivedDiscardedPackets")
-                drops_out = (Get-LongProperty $counter "OutboundDiscardedPackets")
-            }
-        } catch {
-            continue
-        }
+    $PreviousCounters[$adapter.Name] = @{ AtMonoMs = $nowMonoMs; Sent = $sent; Received = $received }
+    $row = [pscustomobject][ordered]@{
+        name = $adapter.Name
+        interface_type = "ethernet"
+        is_up = $true
+        hardware_interface = $true
+        ipv4_address = $LanRelayBindAddress
+        interface_index = $adapter.ifIndex
+        link_speed_mbps = (Convert-LinkSpeedToMbps ([string]$adapter.LinkSpeed))
+        link_speed_reported = [string]$adapter.LinkSpeed
+        mtu = $adapter.MtuSize
+        bytes_sent_total = $sent
+        bytes_received_total = $received
+        bytes_sent_delta = $sentDelta
+        bytes_received_delta = $receivedDelta
+        tx_traffic_rate_mbps = $txRate
+        rx_traffic_rate_mbps = $rxRate
+        packets_sent = (Get-LongProperty $counter "SentUnicastPackets")
+        packets_received = (Get-LongProperty $counter "ReceivedUnicastPackets")
+        errors_in = (Get-LongProperty $counter "ReceivedPacketErrors")
+        errors_out = (Get-LongProperty $counter "OutboundPacketErrors")
+        drops_in = (Get-LongProperty $counter "ReceivedDiscardedPackets")
+        drops_out = (Get-LongProperty $counter "OutboundDiscardedPackets")
     }
-
-    $primary = $null
-    if ($null -ne $defaultAdapter -and $defaultAdapter.HardwareInterface) {
-        $primary = $interfaceRows | Where-Object { $_.name -eq $defaultAdapter.Name } | Select-Object -First 1
-    }
-    if ($null -eq $primary -and $interfaceRows.Count -gt 0) {
-        $physicalRows = @($interfaceRows | Where-Object { $_.hardware_interface })
-        if ($physicalRows.Count -gt 0) {
-            $primary = $physicalRows | Sort-Object @{Expression={ $_.bytes_sent_total + $_.bytes_received_total };Descending=$true} | Select-Object -First 1
-        } else {
-            $primary = $interfaceRows | Sort-Object @{Expression={ $_.bytes_sent_total + $_.bytes_received_total };Descending=$true} | Select-Object -First 1
-        }
-    }
-
-    $defaultInterfaceName = $null
-    if ($defaultAdapter) { $defaultInterfaceName = $defaultAdapter.Name }
-    $wifi = Get-WifiDiagnostics
     return [ordered]@{
-        default_route_interface = $defaultInterfaceName
-        primary_interface = $primary
-        active_interfaces = $interfaceRows
-        wifi = $wifi
-        interface_count = $interfaceRows.Count
-        measurement_source = "Windows Get-NetAdapter and Get-NetAdapterStatistics"
+        default_route_interface = $null
+        primary_interface = $row
+        active_interfaces = @($row)
+        wifi = [ordered]@{ available = $false; reason = "excluded_by_direct_ethernet_only_experiment_scope"; collected = $false }
+        interface_count = 1
+        measurement_scope = "direct_ethernet_only"
+        measurement_source = "Windows Get-NetAdapter and Get-NetAdapterStatistics bound by ASUS IPv4 $LanRelayBindAddress"
     }
 }
 
@@ -235,73 +182,61 @@ function Get-IcmpBurstMeasurement([string]$HostName, [int]$Count = 5) {
     }
 }
 
-function Get-IperfSummary([string]$Executable, [string]$HostName, [int]$Port, [bool]$Udp, [string]$Bitrate, [bool]$Reverse = $false) {
-    $arguments = @("-c", $HostName, "-p", "$Port", "-t", "3", "-J")
-    if ($Reverse -and -not $Udp) { $arguments += "-R" }
-    if ($Udp) { $arguments += @("-u", "-b", $Bitrate) }
-    try {
-        $raw = & $Executable @arguments 2>$null
-        $exitCode = $LASTEXITCODE
-        $text = ($raw -join "`n")
-        $start = $text.IndexOf("{")
-        if ($exitCode -ne 0 -or $start -lt 0) {
-            return [ordered]@{ available = $false; reason = "iperf3_test_failed"; exit_code = $exitCode }
-        }
-        $data = $text.Substring($start) | ConvertFrom-Json
-        $summary = $data.end.sum_received
-        if ($null -eq $summary) { $summary = $data.end.sum }
-        if ($null -eq $summary) { $summary = $data.end.sum_sent }
-        if ($Udp) {
-            return [ordered]@{
-                available = $true
-                direction = "udp_client_to_server"
-                jitter_ms = $summary.jitter_ms
-                lost_packets = $summary.lost_packets
-                packets = $summary.packets
-                packet_loss_pct = $summary.lost_percent
-                throughput_mbps = if ($null -ne $summary.bits_per_second) { [math]::Round(([double]$summary.bits_per_second / 1000000), 4) } else { $null }
-                bits_per_second = $summary.bits_per_second
-                duration_seconds = 3
-            }
-        }
-        $throughput = $null
-        if ($null -ne $summary.bits_per_second) {
-            $throughput = [math]::Round(([double]$summary.bits_per_second / 1000000), 4)
-        }
-        return [ordered]@{ available = $true; direction = if ($Reverse) { "tcp_download_to_client" } else { "tcp_upload_from_client" }; throughput_mbps = $throughput; bits_per_second = $summary.bits_per_second; duration_seconds = 3 }
-    } catch {
-        return [ordered]@{ available = $false; reason = "iperf3_test_unavailable" }
-    }
-}
-
 function Get-ActiveNetworkTests([string]$PingHost, $PairConfiguration, [string]$Phase) {
     $result = [ordered]@{
         phase = $Phase
         measured_at = [DateTimeOffset]::UtcNow.ToString("o")
-        note = "Short active tests are run at session start and near session end, not continuously during LLM interaction."
+        note = "ICMP reachability to the HP API host is sampled at session start and near session end. iPerf3 tests are run only by the HP direct-Ethernet collector at planned measurement points."
         icmp_burst = (Get-IcmpBurstMeasurement $PingHost 5)
     }
-    $target = [string]$PairConfiguration.iperf3_target_host
-    if ([string]::IsNullOrWhiteSpace($target)) {
-        $result.iperf3 = [ordered]@{ available = $false; reason = "participant_network_iperf3_host_not_configured" }
-        return $result
-    }
-    $command = Get-Command "iperf3.exe" -ErrorAction SilentlyContinue
-    if ($null -eq $command) { $command = Get-Command "iperf3" -ErrorAction SilentlyContinue }
-    if ($null -eq $command) {
-        $result.iperf3 = [ordered]@{ available = $false; reason = "iperf3_not_installed"; target_host = $target }
-        return $result
-    }
-    $port = [int]$PairConfiguration.iperf3_target_port
-    $bitrate = [string]$PairConfiguration.iperf3_udp_bitrate
     $result.iperf3 = [ordered]@{
-        target_host = $target
-        target_port = $port
-        tcp_upload = (Get-IperfSummary $command.Source $target $port $false $bitrate $false)
-        tcp_download = (Get-IperfSummary $command.Source $target $port $false $bitrate $true)
-        udp = (Get-IperfSummary $command.Source $target $port $true $bitrate $false)
+        available = $false
+        reason = "participant_side_iperf_disabled_use_hp_direct_ethernet_collector"
+        measurement_owner = "HP 192.168.50.2"
+        target_host = "192.168.50.1"
+        target_port = 5201
     }
     return $result
+}
+
+function Invoke-ControllerStop([string]$Outcome) {
+    if (-not $PairResult.session_id) { return $false }
+    $payload = @{
+        session_id = [string]$PairResult.session_id
+        outcome = $Outcome
+    } | ConvertTo-Json -Compress
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try {
+            $reply = Invoke-RestMethod -Uri "$ControllerUrl/experiment/stop" `
+                -Method Post -ContentType "application/json" -Body $payload -TimeoutSec 60
+            if ($reply.engine_idle -eq $true) {
+                return $true
+            }
+        } catch {
+            Write-Warning "Controller stop attempt $attempt failed: $($_.Exception.Message)"
+        }
+        Start-Sleep -Seconds 2
+    }
+    return $false
+}
+
+function Invoke-ControllerFinalize([double]$RemainingSecondsExact, [int]$AssignmentsTotal, [int]$AssignmentsCompleted, [string]$CompletedAtUtc) {
+    if (-not $PairResult.session_id) { return $false }
+    $payload = @{
+        session_id = [string]$PairResult.session_id
+        remaining_seconds_exact = $RemainingSecondsExact
+        assignments_total = $AssignmentsTotal
+        assignments_completed = $AssignmentsCompleted
+        all_assigned_tasks_completed_at = $CompletedAtUtc
+    } | ConvertTo-Json -Compress
+    try {
+        $null = Invoke-RestMethod -Uri "$ControllerUrl/experiment/finalize" `
+            -Method Post -ContentType "application/json" -Body $payload -TimeoutSec 8
+        return $true
+    } catch {
+        Write-Warning "Could not request the final HP iPerf3 batch: $($_.Exception.Message)"
+        return $false
+    }
 }
 
 $PairBody = @{ pairing_code = $PairCode } | ConvertTo-Json -Compress
@@ -319,6 +254,65 @@ $Token = [string]$PairResult.access_token
 $ExpiresAt = [DateTimeOffset]::Parse([string]$PairResult.expires_at).UtcDateTime
 $Headers = @{ Authorization = "Bearer $Token" }
 $ParsedServer = [Uri]$BaseUrl
+if ([string]::IsNullOrWhiteSpace([string]$PairResult.session_id) -or
+    [string]::IsNullOrWhiteSpace([string]$PairResult.started_at)) {
+    throw "The platform pairing response is missing experiment session lifecycle fields. Deploy the matching backend update first."
+}
+$ControllerSessionStarted = $false
+$ControllerStopSent = $false
+$StopOutcome = $null
+$FinalIperf3Requested = $false
+$FinalIperf3Uploaded = $false
+$FinalIperf3RequestAt = $null
+
+# Start native iPerf3 server on the ASUS physical Ethernet address only.
+$iperfCommand = Get-Command $Iperf3Path -ErrorAction SilentlyContinue
+if ($null -eq $iperfCommand -or [string]::IsNullOrWhiteSpace($iperfCommand.Source)) {
+    throw "Native iperf3 executable not found ($Iperf3Path). Install iperf3 on ASUS or pass -Iperf3Path with its full path."
+}
+$Iperf3Path = $iperfCommand.Source
+$existingIperfListener = @(Get-NetTCPConnection -State Listen -LocalPort $Iperf3Port -ErrorAction SilentlyContinue |
+    Where-Object { $_.LocalAddress -eq $LanRelayBindAddress -or $_.LocalAddress -eq "0.0.0.0" })
+if ($existingIperfListener.Count -gt 0) {
+    throw "TCP port $Iperf3Port is already listening on ASUS. Stop the existing iPerf3/server process before starting this agent; the agent will not reuse an unverified listener."
+}
+$iperfStdout = Join-Path $env:TEMP "llm-qoe-asus-iperf3-server-$Iperf3Port.log"
+$iperfStderr = Join-Path $env:TEMP "llm-qoe-asus-iperf3-server-$Iperf3Port-error.log"
+$IperfServerProcess = Start-Process -FilePath $Iperf3Path -ArgumentList @("-s", "-B", $LanRelayBindAddress, "-p", "$Iperf3Port") `
+    -WindowStyle Hidden -PassThru -RedirectStandardOutput $iperfStdout -RedirectStandardError $iperfStderr
+$iperfListening = $false
+for ($wait = 0; $wait -lt 30; $wait++) {
+    Start-Sleep -Milliseconds 300
+    if ($IperfServerProcess.HasExited) {
+        throw "ASUS iPerf3 server exited during startup. Check $iperfStderr"
+    }
+    $listeners = @(Get-NetTCPConnection -State Listen -LocalPort $Iperf3Port -ErrorAction SilentlyContinue |
+        Where-Object { $_.LocalAddress -eq $LanRelayBindAddress })
+    if ($listeners.Count -gt 0) { $iperfListening = $true; break }
+}
+if (-not $iperfListening) {
+    try { Stop-Process -Id $IperfServerProcess.Id -Force -ErrorAction SilentlyContinue } catch {}
+    throw "ASUS iPerf3 did not bind to $LanRelayBindAddress`:$Iperf3Port. Check firewall, address assignment and $iperfStderr"
+}
+Write-Host "Native iPerf3 server listening only on $LanRelayBindAddress`:$Iperf3Port (PID $($IperfServerProcess.Id))."
+
+# HP -> ASUS physical-LAN measurement relay. The API bearer token remains in
+# this ASUS process; the HP collector never receives or stores platform credentials.
+$LanRelayListener = $null
+$LanRelayPending = $null
+$LanRelayQueue = [System.Collections.Generic.Queue[object]]::new()
+try {
+    $LanRelayListener = [System.Net.HttpListener]::new()
+    $LanRelayListener.Prefixes.Add("http://$($LanRelayBindAddress):$LanRelayPort/")
+    $LanRelayListener.Start()
+    $LanRelayPending = $LanRelayListener.GetContextAsync()
+    Write-Host "Physical-LAN iPerf3 relay listening on $LanRelayBindAddress`:$LanRelayPort (allowed HP peer: $LanRelayAllowedPeer)."
+} catch {
+    if ($LanRelayListener) { try { $LanRelayListener.Close() } catch {} }
+    $LanRelayListener = $null
+    try { if ($IperfServerProcess -and -not $IperfServerProcess.HasExited) { Stop-Process -Id $IperfServerProcess.Id -Force } } catch {}
+    throw "Direct-Ethernet relay could not bind to $LanRelayBindAddress`:$LanRelayPort. Run START-ASUS-PARTICIPANT.ps1 as Administrator first. $($_.Exception.Message)"
+}
 
 # WINDOWS MONOTONIC CLOCK SYNC
 function Get-ClockSync {
@@ -387,8 +381,39 @@ $ClockSync = Get-ClockSync
 $LastClockSyncMonoMs = [System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency
 $StartupTests = Get-ActiveNetworkTests $PingHost $PairResult "baseline_before_experiment"
 
+# Arm HP only after ASUS listeners and startup measurements are ready.
+# remaining_seconds_exact is generated by the backend and avoids relying on HP wall-clock accuracy.
+try {
+    $ArmSessionControl = Invoke-RestMethod -Uri "$BaseUrl/api/participant/network-agent/session-control" `
+        -Method Get -Headers $Headers -TimeoutSec 10
+    if ($ArmSessionControl.session_status -ne "active" -or
+        [double]$ArmSessionControl.remaining_seconds_exact -le 0) {
+        throw "The backend participant experiment session is no longer active."
+    }
+} catch {
+    if ($LanRelayListener) { try { $LanRelayListener.Stop(); $LanRelayListener.Close() } catch {} }
+    try { if ($IperfServerProcess -and -not $IperfServerProcess.HasExited) { Stop-Process -Id $IperfServerProcess.Id -Force } } catch {}
+    throw "Could not confirm the backend session deadline before arming HP. $($_.Exception.Message)"
+}
+$ControllerStartBody = @{
+    session_id = [string]$PairResult.session_id
+    started_at = [string]$PairResult.started_at
+    expires_at = [string]$PairResult.expires_at
+    remaining_seconds_exact = [double]$ArmSessionControl.remaining_seconds_exact
+} | ConvertTo-Json -Compress
+try {
+    $null = Invoke-RestMethod -Uri "$ControllerUrl/experiment/start" `
+        -Method Post -ContentType "application/json" -Body $ControllerStartBody -TimeoutSec 12
+    $ControllerSessionStarted = $true
+    Write-Host "HP controller armed for this participant session; deadline is inherited from the backend."
+} catch {
+    if ($LanRelayListener) { try { $LanRelayListener.Stop(); $LanRelayListener.Close() } catch {} }
+    try { if ($IperfServerProcess -and -not $IperfServerProcess.HasExited) { Stop-Process -Id $IperfServerProcess.Id -Force } } catch {}
+    throw "Could not arm the HP SoftPerfect session manager. Start the HP controller first and verify direct Ethernet connectivity. $($_.Exception.Message)"
+}
+
 Write-Host "Paired with the participant experiment session."
-Write-Host "Collecting Windows adapter counters and Wi-Fi radio diagnostics. SSID, BSSID and MAC addresses are not collected."
+Write-Host "Collecting adapter counters only from ASUS direct Ethernet $LanRelayBindAddress. Wi-Fi and virtual adapters are excluded."
 Write-Host ("Baseline active tests: " + ($StartupTests | ConvertTo-Json -Depth 8 -Compress))
 Write-Host "Sampling adapter statistics every $IntervalSeconds seconds and running five-packet ICMP bursts every 30 seconds. Press Ctrl+C to stop."
 
@@ -399,10 +424,70 @@ $FinalTests = $null
 $FinalTestsCompleted = $false
 $FinalTestsUploaded = $false
 
+try {
 while ([DateTime]::UtcNow -lt $ExpiresAt) {
     $now = [DateTimeOffset]::UtcNow
     $nowMonoMs = [System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency
     $remainingSeconds = ($ExpiresAt - [DateTime]::UtcNow).TotalSeconds
+
+    # The backend is authoritative for early task completion and session invalidation.
+    try {
+        $SessionControl = Invoke-RestMethod -Uri "$BaseUrl/api/participant/network-agent/session-control" `
+            -Method Get -Headers $Headers -TimeoutSec 10
+        if ($SessionControl.session_status -ne "active") {
+            $StopOutcome = if ([DateTime]::UtcNow -ge $ExpiresAt) { "time_expired" } else { "session_invalidated" }
+            break
+        }
+        if ($SessionControl.all_assigned_tasks_completed -and [int]$SessionControl.assignments_total -gt 0) {
+            if (-not $FinalTestsCompleted) {
+                $FinalTests = Get-ActiveNetworkTests $PingHost $PairResult "early_completion"
+                $LatestPing = $FinalTests.icmp_burst
+                $LastPingAtMonoMs = [System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency
+                $FinalTestsCompleted = $true
+            }
+            $StopOutcome = "completed"
+            if (-not $FinalIperf3Requested) {
+                if ($null -eq $FinalIperf3RequestAt) { $FinalIperf3RequestAt = [DateTime]::UtcNow }
+                $FinalIperf3Requested = Invoke-ControllerFinalize `
+                    ([double]$SessionControl.remaining_seconds_exact) `
+                    ([int]$SessionControl.assignments_total) `
+                    ([int]$SessionControl.assignments_completed) `
+                    ([string]$SessionControl.all_assigned_tasks_completed_at)
+            }
+        }
+    } catch {
+        $controlStatus = $null
+        try { $controlStatus = [int]$_.Exception.Response.StatusCode } catch {}
+        if ($controlStatus -in @(401, 403, 410)) {
+            $StopOutcome = if ([DateTime]::UtcNow -ge $ExpiresAt) { "time_expired" } else { "session_invalidated" }
+            break
+        }
+        Write-Warning "Session-control check failed; collection continues until the authoritative deadline: $($_.Exception.Message)"
+    }
+
+    try {
+        $ControllerState = Invoke-RestMethod -Uri "$ControllerUrl/experiment/status" -Method Get -TimeoutSec 5
+        $finalIperfState = $ControllerState.iperf3_final
+        if ($StopOutcome -eq "completed" -and $FinalIperf3Requested -and
+            $null -ne $finalIperfState -and $finalIperfState -isnot [string] -and
+            $finalIperfState.available -eq $false) {
+            $FinalIperf3Uploaded = $true
+        }
+        if (-not $ControllerState.active) {
+            if ($ControllerState.outcome -eq "completed") {
+                $StopOutcome = "completed"
+                # Still upload the final sample/queued iPerf3 result before exiting.
+            } else {
+                if ($ControllerState.outcome -eq "time_expired") { $StopOutcome = "time_expired" }
+                elseif ($ControllerState.outcome -eq "session_invalidated") { $StopOutcome = "session_invalidated" }
+                else { $StopOutcome = "agent_stopped" }
+                break
+            }
+        }
+    } catch {
+        Write-Warning "HP controller status check failed: $($_.Exception.Message)"
+    }
+
     if ($null -eq $LatestPing -or (($nowMonoMs - $LastPingAtMonoMs) / 1000.0) -ge 30) {
         $LatestPing = Get-IcmpBurstMeasurement $PingHost 5
         $LastPingAtMonoMs = [System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency
@@ -418,10 +503,71 @@ while ([DateTime]::UtcNow -lt $ExpiresAt) {
         $ClockSync = Get-ClockSync
         $LastClockSyncMonoMs = [System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency
     }
+    # Accept completed HP relay requests without blocking the 5-second sampler.
+    if ($null -ne $LanRelayListener -and $null -ne $LanRelayPending -and $LanRelayPending.IsCompleted) {
+        $context = $null
+        try {
+            $context = $LanRelayPending.GetAwaiter().GetResult()
+            $remoteAddress = $context.Request.RemoteEndPoint.Address.ToString()
+            if ($context.Request.HttpMethod -ne "POST" -or $context.Request.Url.AbsolutePath -ne "/iperf3") {
+                $context.Response.StatusCode = 404
+            } elseif ($remoteAddress -ne $LanRelayAllowedPeer) {
+                $context.Response.StatusCode = 403
+            } elseif ($context.Request.ContentLength64 -gt 32768) {
+                $context.Response.StatusCode = 413
+            } else {
+                $reader = [System.IO.StreamReader]::new($context.Request.InputStream, $context.Request.ContentEncoding)
+                try { $rawBody = $reader.ReadToEnd() } finally { $reader.Dispose() }
+                if ([System.Text.Encoding]::UTF8.GetByteCount($rawBody) -gt 32768) {
+                    $context.Response.StatusCode = 413
+                } else {
+                    $incoming = $rawBody | ConvertFrom-Json -ErrorAction Stop
+                    if ($incoming.schema_version -ne 1 -or $incoming.source -ne "hp_windows_iperf3_client" -or
+                        $incoming.client.bind_ip -ne $LanRelayAllowedPeer -or
+                        $incoming.server.bind_ip -ne $LanRelayBindAddress) {
+                        $context.Response.StatusCode = 422
+                    } else {
+                        $LanRelayQueue.Enqueue([ordered]@{
+                            source = "hp_windows_iperf3_client"
+                            received_by_asus_at_utc = [DateTimeOffset]::UtcNow.ToString("o")
+                            remote_peer_ip = $remoteAddress
+                            measurement = $incoming
+                        })
+                        $context.Response.StatusCode = 202
+                    }
+                }
+            }
+            $responseBytes = [System.Text.Encoding]::UTF8.GetBytes('{"accepted":true}')
+            $context.Response.ContentType = "application/json"
+            $context.Response.ContentLength64 = $responseBytes.Length
+            $context.Response.OutputStream.Write($responseBytes, 0, $responseBytes.Length)
+        } catch {
+            if ($context) { try { $context.Response.StatusCode = 400 } catch {} }
+            Write-Warning "Rejected HP iPerf3 relay payload: $($_.Exception.Message)"
+        } finally {
+            if ($context) { try { $context.Response.Close() } catch {} }
+            if ($LanRelayListener -and $LanRelayListener.IsListening) {
+                $LanRelayPending = $LanRelayListener.GetContextAsync()
+            }
+        }
+    }
+
+    $LanIperf3Batch = @()
+    while ($LanRelayQueue.Count -gt 0) {
+        $LanIperf3Batch += $LanRelayQueue.Dequeue()
+    }
+    $ContainsFinalIperf3 = $false
+    foreach ($entry in $LanIperf3Batch) {
+        $measurementPhase = [string]$entry.measurement.measurement.phase
+        if ($measurementPhase -in @("early_completion", "near_deadline")) {
+            $ContainsFinalIperf3 = $true
+        }
+    }
+
     $now = [DateTimeOffset]::UtcNow
     $nowMonoMs = [System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency
     $Sample = [ordered]@{
-        agent_version = "1.2.0"
+        agent_version = "1.3.0-direct-ethernet-only"
         operating_system = [System.Environment]::OSVersion.VersionString
         sampled_at = $now.ToString("o")
         client_monotonic_ms = [math]::Round($nowMonoMs, 3)
@@ -431,6 +577,7 @@ while ([DateTime]::UtcNow -lt $ExpiresAt) {
         icmp_burst = $LatestPing
         icmp_burst_age_seconds = [math]::Round((($nowMonoMs - $LastPingAtMonoMs) / 1000.0), 2)
     }
+    if ($LanIperf3Batch.Count -gt 0) { $Sample.physical_lan_iperf3_samples = $LanIperf3Batch }
     if ($SampleCount -eq 0) { $Sample.active_tests = $StartupTests }
     if ($FinalTestsCompleted -and $null -ne $FinalTests -and -not $FinalTestsUploaded) { $Sample.active_tests_near_end = $FinalTests }
 
@@ -444,8 +591,22 @@ while ([DateTime]::UtcNow -lt $ExpiresAt) {
         $Name = if ($Primary) { $Primary.name } else { "adapter unknown" }
         $Type = if ($Primary) { $Primary.interface_type } else { "unknown" }
         $Speed = if ($Primary -and $null -ne $Primary.link_speed_mbps) { $Primary.link_speed_mbps } else { "N/A" }
-        $Signal = if ($Sample.interface.wifi -and $null -ne $Sample.interface.wifi.signal_percent) { $Sample.interface.wifi.signal_percent } else { "N/A" }
-        Write-Host "Samples $SampleCount | $Name | $Type | link $Speed Mbps | Wi-Fi signal $Signal%"
+        Write-Host "Samples $SampleCount | $Name | $Type | link $Speed Mbps | scope direct Ethernet only"
+        if ($ContainsFinalIperf3) { $FinalIperf3Uploaded = $true }
+        if ($StopOutcome -eq "completed") {
+            if ($FinalIperf3Uploaded) {
+                $ControllerStopSent = Invoke-ControllerStop "completed"
+                if (-not $ControllerStopSent) {
+                    Write-Warning "All assigned tasks are complete, but HP has not confirmed SoftPerfect idle. Its independent deadline supervisor remains armed."
+                }
+                break
+            } elseif ($FinalIperf3RequestAt -and
+                ([DateTime]::UtcNow - $FinalIperf3RequestAt).TotalSeconds -ge 45) {
+                Write-Warning "Final HP iPerf3 result was not relayed within 45 seconds; stopping the completed session."
+                $ControllerStopSent = Invoke-ControllerStop "completed"
+                break
+            }
+        }
     } catch {
         $status = $null
         try { $status = [int]$_.Exception.Response.StatusCode } catch {}
@@ -454,9 +615,28 @@ while ([DateTime]::UtcNow -lt $ExpiresAt) {
             break
         }
         Write-Warning "Sample upload failed: $($_.Exception.Message)"
+        foreach ($queuedMeasurement in $LanIperf3Batch) {
+            $LanRelayQueue.Enqueue($queuedMeasurement)
+        }
     }
+    if ([DateTime]::UtcNow -ge $ExpiresAt) { break }
     Start-Sleep -Seconds $IntervalSeconds
 }
 
+} finally {
+    if ($ControllerSessionStarted -and -not $ControllerStopSent) {
+        if (-not $StopOutcome) {
+            $StopOutcome = if ([DateTime]::UtcNow -ge $ExpiresAt) { "time_expired" } else { "agent_stopped" }
+        }
+        $ControllerStopSent = Invoke-ControllerStop $StopOutcome
+        if (-not $ControllerStopSent) {
+            Write-Warning "HP controller stop was not confirmed. The controller's independent deadline supervisor remains the safety fallback."
+        }
+    }
+    if ($LanRelayListener) { try { $LanRelayListener.Stop(); $LanRelayListener.Close() } catch {} }
+    if ($IperfServerProcess -and -not $IperfServerProcess.HasExited) {
+        try { Stop-Process -Id $IperfServerProcess.Id -Force -ErrorAction SilentlyContinue } catch {}
+    }
+}
 Write-Host "Agent finished. Samples uploaded: $SampleCount"
 

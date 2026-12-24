@@ -33,3 +33,21 @@ __pycache__/
 *.log
 *.db
 *.sqlite3
+
+# Local rollback snapshots and one-off diagnostic artifacts (keep locally, do not publish)
+backup-*/
+backup_*/
+*-backup-*/
+*_backup_*/
+*.bak
+*.bak.*
+*.backup-*
+*.before-*
+*.pre-*
+baseline_tcp.json
+profile2_tcp.json
+profile2_udp.json
+compose-inspect.txt
+
+# The web build uses this lockfile for reproducible npm installs.
+!web/package-lock.json
