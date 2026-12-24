@@ -245,7 +245,7 @@ async def gateway_is_ready():
         return bool(
             status.get("available") is True
             and status.get("driver") is True
-            and adapter.get("index") == 1
+            and adapter.get("index") == 3
             and str(adapter.get("mac", "")).lower().replace("-", ":") == "f0:4e:a4:2b:ff:9d"
         )
     except Exception:
@@ -2807,10 +2807,10 @@ async def admin_deployment_status(admin: User=Depends(admin_user)):
             gateway_error = type(exc).__name__
     gateway_reachable = gateway_configured and gateway_status is not None
     gateway_egress_ready = bool(
-        gateway_status and "eth0" in (gateway_status.get("target_interfaces") or []))
+        gateway_status and gateway_status.get("available") is True and gateway_status.get("driver") is True and (gateway_status.get("adapter") or {}).get("index") == 3 and str((gateway_status.get("adapter") or {}).get("mac", "")).lower().replace("-", ":") == "f0:4e:a4:2b:ff:9d")
     gateway_ready = gateway_reachable and gateway_egress_ready
-    gateway_reason = ("ready_egress_eth0" if gateway_ready else
-        "eth0_egress_not_configured" if gateway_reachable else
+    gateway_reason = ("ready_physical_ethernet_egress" if gateway_ready else
+        "physical_ethernet_egress_not_ready" if gateway_reachable else
         "missing_control_url" if not gateway_url_configured else
         "missing_controller_credential" if not gateway_auth_configured else
         "controller_unreachable")
@@ -2823,8 +2823,8 @@ async def admin_deployment_status(admin: User=Depends(admin_user)):
         "gateway_reachable": gateway_reachable,
         "gateway_full_duplex_ready": False,
         "gateway_egress_ready": gateway_egress_ready,
-        "network_mode": "shared-app-network-namespace-gateway-eth0-egress" if gateway_ready else "baseline-only",
-        "network_scope": "single-laptop Docker/WSL2 virtual interfaces; not a physical two-NIC external gateway",
+        "network_mode": "windows-ndis-physical-ethernet-egress" if gateway_ready else "baseline-only",
+        "network_scope": "HP OMEN physical Ethernet egress to ASUS participant; impairment is applied only on HP Ethernet egress",
         "require_gateway": settings.require_gateway,
         "gateway_status": gateway_status,
         "gateway_status_error": gateway_error,
