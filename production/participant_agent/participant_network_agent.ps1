@@ -301,19 +301,96 @@ Write-Host "Native iPerf3 server listening only on $LanRelayBindAddress`:$Iperf3
 $LanRelayListener = $null
 $LanRelayPending = $null
 $LanRelayQueue = [System.Collections.Generic.Queue[object]]::new()
-try {
-    $LanRelayListener = [System.Net.HttpListener]::new()
-    $LanRelayListener.Prefixes.Add("http://$($LanRelayBindAddress):$LanRelayPort/")
-    $LanRelayListener.Start()
-    $LanRelayPending = $LanRelayListener.GetContextAsync()
-    Write-Host "Physical-LAN iPerf3 relay listening on $LanRelayBindAddress`:$LanRelayPort (allowed HP peer: $LanRelayAllowedPeer)."
-} catch {
-    if ($LanRelayListener) { try { $LanRelayListener.Close() } catch {} }
-    $LanRelayListener = $null
-    try { if ($IperfServerProcess -and -not $IperfServerProcess.HasExited) { Stop-Process -Id $IperfServerProcess.Id -Force } } catch {}
-    throw "Direct-Ethernet relay could not bind to $LanRelayBindAddress`:$LanRelayPort. Run START-ASUS-PARTICIPANT.ps1 as Administrator first. $($_.Exception.Message)"
+
+function Send-LanRelayHttpResponse([System.Net.Sockets.NetworkStream]$Stream, [int]$StatusCode, [string]$Reason, [string]$Body) {
+    $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($Body)
+    $crlf = [string][char]13 + [string][char]10
+    $header = "HTTP/1.1 $StatusCode $Reason" + $crlf + "Content-Type: application/json; charset=utf-8" + $crlf + "Content-Length: $($bodyBytes.Length)" + $crlf + "Connection: close" + $crlf + "Cache-Control: no-store" + $crlf + $crlf
+    $headerBytes = [System.Text.Encoding]::ASCII.GetBytes($header)
+    $Stream.Write($headerBytes, 0, $headerBytes.Length)
+    if ($bodyBytes.Length -gt 0) { $Stream.Write($bodyBytes, 0, $bodyBytes.Length) }
+    $Stream.Flush()
 }
 
+function Invoke-LanRelayTcpClient([System.Net.Sockets.TcpClient]$Client) {
+    $stream = $Client.GetStream()
+    $stream.ReadTimeout = 2000
+    $stream.WriteTimeout = 2000
+    $status = 400
+    $reason = "Bad Request"
+    $responseBody = '{"accepted":false}'
+    $received = New-Object System.IO.MemoryStream
+    try {
+        $remoteAddress = $Client.Client.RemoteEndPoint.Address.ToString()
+        if ($remoteAddress -ne $LanRelayAllowedPeer) { $status = 403; $reason = "Forbidden"; throw "Peer is not the authorized HP Ethernet address." }
+        $buffer = New-Object byte[] 4096
+        $headerEnd = -1
+        while ($headerEnd -lt 0) {
+            $read = $stream.Read($buffer, 0, $buffer.Length)
+            if ($read -le 0) { throw "Connection closed before HTTP headers were complete." }
+            $received.Write($buffer, 0, $read)
+            if ($received.Length -gt 8192) { $status = 431; $reason = "Request Header Fields Too Large"; throw "HTTP headers exceed 8192 bytes." }
+            $all = $received.ToArray()
+            for ($i = [math]::Max(0, $all.Length - $read - 3); $i -le $all.Length - 4; $i++) {
+                if ($all[$i] -eq 13 -and $all[$i+1] -eq 10 -and $all[$i+2] -eq 13 -and $all[$i+3] -eq 10) { $headerEnd = $i + 4; break }
+            }
+        }
+        $all = $received.ToArray()
+        $headerText = [System.Text.Encoding]::ASCII.GetString($all, 0, $headerEnd)
+        $headerLines = $headerText.TrimEnd([char]13, [char]10) -split ([string][char]13 + [string][char]10)
+        if ($headerLines.Count -lt 1 -or $headerLines[0] -notmatch '^POST /iperf3 HTTP/1\.[01]$') { $status = 404; $reason = "Not Found"; throw "Only POST /iperf3 is supported." }
+        $headersIn = @{}
+        for ($i = 1; $i -lt $headerLines.Count; $i++) {
+            if ($headerLines[$i] -match '^([^:]+):\s*(.*)$') { $headersIn[$Matches[1].ToLowerInvariant()] = $Matches[2].Trim() }
+        }
+        if (-not $headersIn.ContainsKey("content-length")) { throw "Content-Length is required." }
+        if ($headersIn.ContainsKey("transfer-encoding")) { throw "Transfer-Encoding is not supported." }
+        $contentLength = 0
+        if (-not [int]::TryParse([string]$headersIn["content-length"], [ref]$contentLength) -or $contentLength -lt 0) { throw "Invalid Content-Length." }
+        if ($contentLength -gt 32768) { $status = 413; $reason = "Payload Too Large"; throw "Request body exceeds 32768 bytes." }
+        $bodyOffset = $all.Length - $headerEnd
+        $bodyBuffer = New-Object byte[] $contentLength
+        $copyCount = [math]::Min($bodyOffset, $contentLength)
+        if ($copyCount -gt 0) { [Array]::Copy($all, $headerEnd, $bodyBuffer, 0, $copyCount) }
+        $bodyRead = $copyCount
+        while ($bodyRead -lt $contentLength) {
+            $read = $stream.Read($bodyBuffer, $bodyRead, $contentLength - $bodyRead)
+            if ($read -le 0) { throw "Connection closed before the HTTP body was complete." }
+            $bodyRead += $read
+        }
+        $utf8 = New-Object System.Text.UTF8Encoding($false, $true)
+        $incoming = $utf8.GetString($bodyBuffer) | ConvertFrom-Json -ErrorAction Stop
+        if ($incoming.schema_version -ne 1 -or $incoming.source -ne "hp_windows_iperf3_client" -or $incoming.client.bind_ip -ne $LanRelayAllowedPeer -or $incoming.server.bind_ip -ne $LanRelayBindAddress) {
+            $status = 422; $reason = "Unprocessable Entity"; throw "Relay payload did not match expected schema or endpoints."
+        }
+        $LanRelayQueue.Enqueue([ordered]@{
+            source = "hp_windows_iperf3_client"
+            received_by_asus_at_utc = [DateTimeOffset]::UtcNow.ToString("o")
+            remote_peer_ip = $remoteAddress
+            measurement = $incoming
+        })
+        $status = 202; $reason = "Accepted"; $responseBody = '{"accepted":true}'
+    } catch {
+        if ($status -eq 400) { Write-Warning "Rejected HP iPerf3 relay request: $($_.Exception.Message)" }
+    } finally {
+        try { Send-LanRelayHttpResponse $stream $status $reason $responseBody } catch {}
+        try { $received.Dispose() } catch {}
+        try { $Client.Close() } catch {}
+    }
+}
+
+try {
+    $bindIp = [System.Net.IPAddress]::Parse($LanRelayBindAddress)
+    $LanRelayListener = [System.Net.Sockets.TcpListener]::new($bindIp, $LanRelayPort)
+    $LanRelayListener.Start(16)
+    $LanRelayPending = $LanRelayListener.AcceptTcpClientAsync()
+    Write-Host ("TCP-based HTTP relay listening only on {0}:{1} (allowed HP peer: {2})." -f $LanRelayBindAddress, $LanRelayPort, $LanRelayAllowedPeer)
+} catch {
+    if ($LanRelayListener) { try { $LanRelayListener.Stop() } catch {} }
+    $LanRelayListener = $null
+    try { if ($IperfServerProcess -and -not $IperfServerProcess.HasExited) { Stop-Process -Id $IperfServerProcess.Id -Force } } catch {}
+    throw ("Direct-Ethernet TCP relay could not bind to {0}:{1}. {2}" -f $LanRelayBindAddress, $LanRelayPort, $_.Exception.Message)
+}
 # WINDOWS MONOTONIC CLOCK SYNC
 function Get-ClockSync {
     $samples = @()
@@ -391,7 +468,7 @@ try {
         throw "The backend participant experiment session is no longer active."
     }
 } catch {
-    if ($LanRelayListener) { try { $LanRelayListener.Stop(); $LanRelayListener.Close() } catch {} }
+    if ($LanRelayListener) { try { $LanRelayListener.Stop() } catch {} }
     try { if ($IperfServerProcess -and -not $IperfServerProcess.HasExited) { Stop-Process -Id $IperfServerProcess.Id -Force } } catch {}
     throw "Could not confirm the backend session deadline before arming HP. $($_.Exception.Message)"
 }
@@ -407,7 +484,7 @@ try {
     $ControllerSessionStarted = $true
     Write-Host "HP controller armed for this participant session; deadline is inherited from the backend."
 } catch {
-    if ($LanRelayListener) { try { $LanRelayListener.Stop(); $LanRelayListener.Close() } catch {} }
+    if ($LanRelayListener) { try { $LanRelayListener.Stop() } catch {} }
     try { if ($IperfServerProcess -and -not $IperfServerProcess.HasExited) { Stop-Process -Id $IperfServerProcess.Id -Force } } catch {}
     throw "Could not arm the HP SoftPerfect session manager. Start the HP controller first and verify direct Ethernet connectivity. $($_.Exception.Message)"
 }
@@ -503,51 +580,18 @@ while ([DateTime]::UtcNow -lt $ExpiresAt) {
         $ClockSync = Get-ClockSync
         $LastClockSyncMonoMs = [System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency
     }
-    # Accept completed HP relay requests without blocking the 5-second sampler.
+    # Accept completed TCP relay requests without blocking the 5-second sampler.
     if ($null -ne $LanRelayListener -and $null -ne $LanRelayPending -and $LanRelayPending.IsCompleted) {
-        $context = $null
+        $client = $null
         try {
-            $context = $LanRelayPending.GetAwaiter().GetResult()
-            $remoteAddress = $context.Request.RemoteEndPoint.Address.ToString()
-            if ($context.Request.HttpMethod -ne "POST" -or $context.Request.Url.AbsolutePath -ne "/iperf3") {
-                $context.Response.StatusCode = 404
-            } elseif ($remoteAddress -ne $LanRelayAllowedPeer) {
-                $context.Response.StatusCode = 403
-            } elseif ($context.Request.ContentLength64 -gt 32768) {
-                $context.Response.StatusCode = 413
-            } else {
-                $reader = [System.IO.StreamReader]::new($context.Request.InputStream, $context.Request.ContentEncoding)
-                try { $rawBody = $reader.ReadToEnd() } finally { $reader.Dispose() }
-                if ([System.Text.Encoding]::UTF8.GetByteCount($rawBody) -gt 32768) {
-                    $context.Response.StatusCode = 413
-                } else {
-                    $incoming = $rawBody | ConvertFrom-Json -ErrorAction Stop
-                    if ($incoming.schema_version -ne 1 -or $incoming.source -ne "hp_windows_iperf3_client" -or
-                        $incoming.client.bind_ip -ne $LanRelayAllowedPeer -or
-                        $incoming.server.bind_ip -ne $LanRelayBindAddress) {
-                        $context.Response.StatusCode = 422
-                    } else {
-                        $LanRelayQueue.Enqueue([ordered]@{
-                            source = "hp_windows_iperf3_client"
-                            received_by_asus_at_utc = [DateTimeOffset]::UtcNow.ToString("o")
-                            remote_peer_ip = $remoteAddress
-                            measurement = $incoming
-                        })
-                        $context.Response.StatusCode = 202
-                    }
-                }
-            }
-            $responseBytes = [System.Text.Encoding]::UTF8.GetBytes('{"accepted":true}')
-            $context.Response.ContentType = "application/json"
-            $context.Response.ContentLength64 = $responseBytes.Length
-            $context.Response.OutputStream.Write($responseBytes, 0, $responseBytes.Length)
+            $client = $LanRelayPending.GetAwaiter().GetResult()
+            Invoke-LanRelayTcpClient $client
         } catch {
-            if ($context) { try { $context.Response.StatusCode = 400 } catch {} }
-            Write-Warning "Rejected HP iPerf3 relay payload: $($_.Exception.Message)"
+            if ($client) { try { $client.Close() } catch {} }
+            Write-Warning "Physical-LAN TCP relay request failed: $($_.Exception.Message)"
         } finally {
-            if ($context) { try { $context.Response.Close() } catch {} }
-            if ($LanRelayListener -and $LanRelayListener.IsListening) {
-                $LanRelayPending = $LanRelayListener.GetContextAsync()
+            if ($LanRelayListener) {
+                try { $LanRelayPending = $LanRelayListener.AcceptTcpClientAsync() } catch { $LanRelayPending = $null }
             }
         }
     }
@@ -633,7 +677,7 @@ while ([DateTime]::UtcNow -lt $ExpiresAt) {
             Write-Warning "HP controller stop was not confirmed. The controller's independent deadline supervisor remains the safety fallback."
         }
     }
-    if ($LanRelayListener) { try { $LanRelayListener.Stop(); $LanRelayListener.Close() } catch {} }
+    if ($LanRelayListener) { try { $LanRelayListener.Stop() } catch {} }
     if ($IperfServerProcess -and -not $IperfServerProcess.HasExited) {
         try { Stop-Process -Id $IperfServerProcess.Id -Force -ErrorAction SilentlyContinue } catch {}
     }
