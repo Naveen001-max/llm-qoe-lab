@@ -61,7 +61,7 @@ class ResearchReadinessRegressionTests(unittest.TestCase):
         self.assertIn('UniqueConstraint("session_id", "agent_sample_id"', self.models)
         self.assertIn('on_conflict_do_nothing(index_elements=["session_id", "agent_sample_id"])', self.main)
         self.assertIn('"agent_sample_id": agent_sample_id', self.main)
-        self.assertIn('"agent_sample_id"', self.export)
+        self.assertIn("'agent_sample_id'", self.export)
         self.assertIn('"agent_sample_id"', self.admin)
 
     def test_asus_sample_spool_retries_and_acknowledges(self):

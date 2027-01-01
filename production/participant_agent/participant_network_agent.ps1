@@ -1,4 +1,4 @@
-﻿﻿param(
+param(
     [Parameter(Mandatory = $true)][string]$Server,
     [Parameter(Mandatory = $false)][string]$PairCode,
     [Parameter(Mandatory = $false)][ValidateRange(2,30)][int]$IntervalSeconds = 5,
