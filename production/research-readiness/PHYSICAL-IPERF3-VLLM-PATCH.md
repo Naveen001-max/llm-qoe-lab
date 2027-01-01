@@ -16,6 +16,7 @@
 - The API uses a unique (session_id, agent_sample_id) constraint, so a timeout after database commit cannot create duplicate sample rows.
 - Physical iPerf3 batches are acknowledged only after backend persistence is confirmed.
 - The agent reports generated, acknowledged, pending and retry-attempt counts, and drains queued samples before completing a session.
+- The workbook includes a Participant Sessions worksheet; active sessions are explicitly marked INCOMPLETE_ACTIVE_SESSION_REVIEW_REQUIRED. Participant CSV/XLSX rows carry session status and finalized flags.
 
 ## Phase 3 — native vLLM metrics
 - The WSL launcher enables vLLM per-request metrics and forced usage chunks.

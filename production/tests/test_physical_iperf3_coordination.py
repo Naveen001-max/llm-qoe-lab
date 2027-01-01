@@ -71,6 +71,13 @@ class ResearchReadinessRegressionTests(unittest.TestCase):
         self.assertIn("Write-LanSampleAcknowledgement", self.participant)
         self.assertIn("pending: $($LanSampleQueue.Count)", self.participant)
 
+    def test_active_sessions_are_labeled_in_workbook_and_csv(self):
+        self.assertIn('create_sheet("Participant Sessions")', self.main)
+        self.assertIn("INCOMPLETE_ACTIVE_SESSION_REVIEW_REQUIRED", self.main)
+        self.assertIn("'participant_session_status'", self.export)
+        self.assertIn("'participant_session_finalized'", self.export)
+        self.assertIn('"participant_session_status": session_status_by_id', self.admin)
+
     def test_sample_idempotency_migration_is_chained_after_physical_batch_migration(self):
         self.assertIn('revision = "20270101_sample_idempotency"', self.migration)
         self.assertIn('down_revision = "20261230_phys_iperf3"', self.migration)
