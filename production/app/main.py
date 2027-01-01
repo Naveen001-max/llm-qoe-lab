@@ -202,7 +202,7 @@ async def apply_gateway_profile(profile: dict):
         raise RuntimeError("GATEWAY_TOKEN_NOT_CONFIGURED")
     config={k:profile.get(k,0) for k in ("latency_ms","jitter_ms","loss_pct","bandwidth_mbps")}
     async with httpx.AsyncClient(
-        timeout=15,
+        timeout=75,
         verify=settings.gateway_ca_bundle or True,
     ) as client:
         response=await client.post(
@@ -1488,21 +1488,32 @@ async def receive_participant_network_agent_sample(
         "skipped_batch_session_references": skipped_batch_session_references,
         "skipped_batches_remain_in_raw_sample_payload": True,
     }
-    row = ParticipantNetworkSample(
+    agent_sample_id = str(sample_payload.get("agent_sample_id") or "").strip()[:80]
+    if not agent_sample_id:
+        raise HTTPException(422, "agent_sample_id is required for idempotent participant sample upload")
+    sample_payload["agent_sample_id"] = agent_sample_id
+    sample_stmt = pg_insert(ParticipantNetworkSample).values(
         session_id=session.id,
         experiment_id=session.experiment_id,
         participant_id=user.id,
         assignment_id=session.active_assignment_id,
         trace_id=session.active_trace_id,
         request_id=session.active_request_id,
+        agent_sample_id=agent_sample_id,
         source="windows_participant_agent",
         sampled_at=sampled_at,
         received_at=utcnow(),
         payload=sample_payload,
-    )
+    ).on_conflict_do_nothing(index_elements=["session_id", "agent_sample_id"])
+    await db.execute(sample_stmt)
     session.agent_last_seen_at = utcnow()
-    db.add(row)
     await db.commit()
+    row = await db.scalar(select(ParticipantNetworkSample).where(
+        ParticipantNetworkSample.session_id == session.id,
+        ParticipantNetworkSample.agent_sample_id == agent_sample_id,
+    ))
+    if row is None:
+        raise HTTPException(503, "Participant sample persistence could not be confirmed; retry required")
     unique_batch_keys = sorted(set(persisted_batch_keys))
     verified_batch_keys = []
     for batch_session_id, batch_id in unique_batch_keys:
@@ -1521,6 +1532,7 @@ async def receive_participant_network_agent_sample(
     return {
         "accepted": True,
         "sample_id": row.id,
+        "agent_sample_id": agent_sample_id,
         "physical_lan_iperf3_batches_inserted": batch_inserted,
         "physical_lan_iperf3_batches_duplicate": batch_duplicates,
         "physical_lan_iperf3_batches_persisted": persisted_batch_count,
@@ -3675,7 +3687,8 @@ async def export_study_workbook(
         payload = network_event.payload or {}
         network_sheet.append([payload.get(k) for k in network_fields])
     participant_network_sheet = wb.create_sheet("Participant Network Raw")
-    participant_network_sheet.append(["sample_id", "session_id", "experiment_id", "participant_code",
+    participant_network_sheet.append(["sample_id", "agent_sample_id", "participant_session_status",
+        "participant_session_finalized", "session_id", "experiment_id", "participant_code",
         "assignment_id", "trace_id", "request_id", "source", "sampled_at_utc", "received_at_utc",
         "client_monotonic_ms", "clock_offset_ms_server_minus_client", "clock_uncertainty_ms",
         "clock_sync_source", "sample_payload_json"])
@@ -3689,11 +3702,57 @@ async def export_study_workbook(
             select(Assignment.id).where(Assignment.task_id == task_id)
         ))
     participant_sample_rows = (await db.execute(participant_sample_query)).all()
+    participant_session_query = select(ParticipantExperimentSession).order_by(ParticipantExperimentSession.started_at)
+    if experiment_id:
+        participant_session_query = participant_session_query.where(
+            ParticipantExperimentSession.experiment_id == experiment_id
+        )
+    participant_session_rows = (await db.scalars(participant_session_query)).all()
+    session_status_by_id = {item.id: (item.status or "unknown") for item in participant_session_rows}
+    samples_by_session = {}
+    for _sample_row, _participant_code in participant_sample_rows:
+        samples_by_session.setdefault(_sample_row.session_id, []).append(_sample_row)
+    session_status_sheet = wb.create_sheet("Participant Sessions")
+    session_status_sheet.append([
+        "session_id", "participant_code", "experiment_id", "session_status",
+        "export_disposition", "started_at_utc", "expires_at_utc", "agent_paired_at_utc",
+        "agent_last_seen_at_utc", "active_assignment_id", "active_trace_id", "active_request_id",
+        "observed_trace_ids_json", "observed_request_ids_json", "network_sample_count", "request_count",
+    ])
+    _requests_by_trace = {}
+    for _request_row in requests:
+        _requests_by_trace.setdefault(_request_row.trace_id, []).append(_request_row)
+    for _session in participant_session_rows:
+        _session_samples = samples_by_session.get(_session.id, [])
+        _trace_ids = {item.trace_id for item in _session_samples if item.trace_id}
+        _request_ids = {item.request_id for item in _session_samples if item.request_id}
+        if _session.active_trace_id:
+            _trace_ids.add(_session.active_trace_id)
+        if _session.active_request_id:
+            _request_ids.add(_session.active_request_id)
+        _session_status = _session.status or "unknown"
+        _disposition = ("INCOMPLETE_ACTIVE_SESSION_REVIEW_REQUIRED"
+                        if _session_status == "active" else f"CLOSED_STATUS:{_session_status}")
+        _request_count = sum(len(_requests_by_trace.get(trace_id, [])) for trace_id in _trace_ids)
+        session_status_sheet.append([
+            _session.id, participant_codes.get(_session.participant_id, "UNKNOWN"),
+            _session.experiment_id, _session_status, _disposition,
+            _session.started_at.isoformat() if _session.started_at else None,
+            _session.expires_at.isoformat() if _session.expires_at else None,
+            _session.agent_paired_at.isoformat() if _session.agent_paired_at else None,
+            _session.agent_last_seen_at.isoformat() if _session.agent_last_seen_at else None,
+            _session.active_assignment_id, _session.active_trace_id, _session.active_request_id,
+            json.dumps(sorted(_trace_ids)), json.dumps(sorted(_request_ids)),
+            len(_session_samples), _request_count,
+        ])
     for sample_row, participant_code in participant_sample_rows:
         sample_payload = sample_row.payload or {}
         clock = sample_payload.get("clock_sync") or {}
+        _session_status = session_status_by_id.get(sample_row.session_id, "unknown")
         participant_network_sheet.append([
-            sample_row.id, sample_row.session_id, sample_row.experiment_id, participant_code or "UNKNOWN",
+            sample_row.id, sample_row.agent_sample_id or sample_payload.get("agent_sample_id"),
+            _session_status, _session_status not in ("unknown", "active"), sample_row.session_id,
+            sample_row.experiment_id, participant_code or "UNKNOWN",
             sample_row.assignment_id, sample_row.trace_id, sample_row.request_id, sample_row.source,
             sample_row.sampled_at.isoformat() if sample_row.sampled_at else None,
             sample_row.received_at.isoformat() if sample_row.received_at else None,
@@ -3980,7 +4039,10 @@ async def export_study_workbook(
         _eudp = _end.get("udp") or {}
         _clock = _sp.get("clock_sync") or {}
         _vals = {
-            "sample_id":_s.id,"session_id":_s.session_id,"experiment_id":_s.experiment_id,
+            "sample_id":_s.id,"agent_sample_id":_s.agent_sample_id or _sp.get("agent_sample_id"),
+            "participant_session_status":session_status_by_id.get(_s.session_id, "unknown"),
+            "participant_session_finalized":session_status_by_id.get(_s.session_id) not in (None, "unknown", "active"),
+            "session_id":_s.session_id,"experiment_id":_s.experiment_id,
             "experiment_name":_sample_experiment.name if _sample_experiment else None,
             "task_code":_sample_task.task_code if _sample_task else None,
             "participant_code":_pc or "UNKNOWN","assignment_id":_s.assignment_id,"trace_id":_s.trace_id,
@@ -4074,6 +4136,7 @@ async def export_study_workbook(
     dictionary.append(["parameter_group", "parameter", "unit", "source", "availability_rule", "interpretation"])
     dictionary_rows = [
         ("Identity/context","participant_id","pseudonymous ID","Platform session","Always when session is valid","Never export direct account identifiers"),
+        ("Identity/context","participant_session_status / participant_session_finalized","status / boolean","ParticipantExperimentSession","When a session row exists","Active sessions are marked INCOMPLETE_ACTIVE_SESSION_REVIEW_REQUIRED; closed states retain their exact status"),
         ("Identity/context","experiment_id / session_id / task_id / request_id / trace_id / condition_id","ID","Platform DB","Where linked","Join keys; retain exact provenance"),
         ("Identity/context","condition_applied / condition_verified","boolean","Gateway acknowledgement and verification event","Only when gateway responds","Configured condition is not proof of applied condition"),
         ("Clock","sampled_at_utc / received_at_utc","UTC timestamp","Windows agent / API host","Always for accepted samples","Keep source timestamps distinct"),
@@ -4122,6 +4185,8 @@ async def export_study_workbook(
     manifest.append(["questionnaire_rows", len(questionnaires)])
     manifest.append(["iperf3_network_measurement_rows", len(network_events)])
     manifest.append(["participant_network_sample_rows", len(participant_sample_rows)])
+    manifest.append(["participant_experiment_session_rows", len(participant_session_rows)])
+    manifest.append(["active_incomplete_session_rows", sum(1 for item in participant_session_rows if item.status == "active")])
     manifest.append(["network_configuration_history_rows", len(_history_rows)])
     manifest.append(["participant_network_measurements_rows", len(participant_sample_rows)])
     manifest.append(["physical_lan_iperf3_batch_records", len(physical_batch_records)])

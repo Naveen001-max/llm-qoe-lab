@@ -245,11 +245,13 @@ class ParticipantNetworkSample(Base):
     assignment_id: Mapped[str | None] = mapped_column(ForeignKey("assignments.id", ondelete="SET NULL"), nullable=True, index=True)
     trace_id: Mapped[str | None] = mapped_column(ForeignKey("traces.id", ondelete="SET NULL"), nullable=True, index=True)
     request_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
+    agent_sample_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
     source: Mapped[str] = mapped_column(String(48), default="windows_participant_agent")
     sampled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     payload: Mapped[dict] = mapped_column(JSON, default=dict)
     __table_args__ = (
+        UniqueConstraint("session_id", "agent_sample_id", name="uq_participant_network_sample_agent_id"),
         Index("ix_participant_network_samples_experiment_time", "experiment_id", "sampled_at"),
         Index("ix_participant_network_samples_participant_time", "participant_id", "sampled_at"),
     )
