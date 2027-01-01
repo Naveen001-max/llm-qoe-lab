@@ -7,7 +7,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .db import get_db
 from .models import (User, Experiment, Task, Assignment, Trace, ChatRequest, Event,
     Questionnaire, RubricScore, ModelSnapshot, ExperimentConsent, MoralDilemmaSession,
-    StudyTaskSession, ParticipantExperimentSession, ParticipantNetworkSample, uid, utcnow)
+    StudyTaskSession, ParticipantExperimentSession, ParticipantNetworkSample,
+    PhysicalLanIperf3Batch, uid, utcnow)
+from .research_export import (unwrap_physical_lan_batch, merge_physical_lan_batch_sources,
+    flatten_physical_lan_batch_tests, profile_from_profile_event,
+    PARTICIPANT_NETWORK_EXPORT_FIELDS, build_profile_comparison_rows,
+    resolve_physical_batch_session_metadata, normalize_inference_engine_metrics)
 from .security import admin_user
 from .config import settings
 from .protocol import NETWORK_PROFILES
@@ -19,7 +24,7 @@ router = APIRouter(prefix="/api/admin", tags=["admin-extended"])
 
 # RESEARCH_EXPORT_NETWORK_TRACEABILITY_CORRECTIONS_V1
 NETWORK_PROFILE_EVENT_TYPES = {
-    "network_profile_applied", "baseline_only_no_gateway", "network_profile_changed",
+    "network_profile_applied", "response_network_profile_applied", "baseline_only_no_gateway", "network_profile_changed",
     "network_profile_changed_during_stream", "network_profile_changed_during_task",
     "network_profile_change_failed", "network_profile_verification_failed",
     "network_profile_apply_failed", "network_profile_apply_rollback",
@@ -30,26 +35,20 @@ def _network_profile_event_state(profile_events, fallback_config=None):
     ordered = sorted(profile_events, key=lambda item: item.occurred_at.isoformat() if item.occurred_at else "")
     def payload_of(item):
         return (item.payload or {}) if item is not None else {}
-    def configured_from(payload):
-        for key in ("new_configured_profile", "configured_network_profile", "network_profile",
-                    "configured_profile", "requested_profile"):
-            value = payload.get(key)
-            if isinstance(value, dict) and value:
-                return value
-        if payload.get("event_type") == "network_profile_applied":
-            value = payload.get("profile")
-            if isinstance(value, dict) and value:
-                return value
-        return None
-    configured_event = next((item for item in reversed(ordered) if configured_from(payload_of(item))), None)
-    configured = configured_from(payload_of(configured_event)) if configured_event else None
+    def configured_from(event):
+        payload = payload_of(event)
+        value = profile_from_profile_event(event.event_type if event else None, payload)
+        return value or None
+    configured_event = next((item for item in reversed(ordered) if configured_from(item)), None)
+    configured = configured_from(configured_event) if configured_event else None
     if not configured:
         configured = fallback_config if isinstance(fallback_config, dict) else {}
     def ack_of(payload):
-        value = payload.get("gateway_ack") or payload.get("rollback_gateway_ack")
+        value = payload.get("gateway_reset_ack") or payload.get("gateway_ack") or payload.get("rollback_gateway_ack")
         return value if isinstance(value, dict) else {}
     ack_event = next((item for item in reversed(ordered) if ack_of(payload_of(item)) or
-                      "gateway_profile_applied" in payload_of(item) or "network_profile_applied" in payload_of(item)), None)
+                      "gateway_profile_applied" in payload_of(item) or "network_profile_applied" in payload_of(item)
+                          or item.event_type == "response_network_profile_applied"), None)
     ack_payload = payload_of(ack_event)
     latest_ack = ack_of(ack_payload)
     def verification_of(payload):
@@ -61,13 +60,16 @@ def _network_profile_event_state(profile_events, fallback_config=None):
     latest_verification = verification_of(verification_payload)
     applied_event = next((item for item in reversed(ordered) if ack_of(payload_of(item)).get("applied") is True or
                           payload_of(item).get("gateway_profile_applied") is True or
-                          payload_of(item).get("network_profile_applied") is True), None)
+                          payload_of(item).get("network_profile_applied") is True or
+                          item.event_type == "response_network_profile_applied"), None)
     applied_payload = payload_of(applied_event)
     applied_ack = ack_of(applied_payload)
     applied_profile = (applied_ack.get("profile") or applied_payload.get("applied_profile") or
-                       (applied_payload.get("profile") if applied_payload.get("event_type") == "network_profile_applied" else {}) or {})
-    gateway_applied = None if ack_event is None else ack_payload.get("gateway_profile_applied",
-        ack_payload.get("network_profile_applied", latest_ack.get("applied")))
+                       (applied_payload.get("profile") if applied_event and applied_event.event_type in
+                        {"network_profile_applied", "response_network_profile_applied"} else {}) or {})
+    gateway_applied = (True if applied_event and applied_event.event_type == "response_network_profile_applied"
+        else None if ack_event is None else ack_payload.get("gateway_profile_applied",
+        ack_payload.get("network_profile_applied", latest_ack.get("applied"))))
     gateway_verified = None if verification_event is None else verification_payload.get(
         "gateway_profile_verified", latest_verification.get("verified"))
     latest_event = ordered[-1] if ordered else None
@@ -566,12 +568,22 @@ async def participant_network_samples(db: AsyncSession = Depends(get_db), admin:
 @router.post("/network/iperf3-probe")
 async def iperf3_probe(db: AsyncSession = Depends(get_db), admin: User = Depends(admin_user)):
     configured_host = (settings.iperf3_server_host or "").strip()
-    hosts = [configured_host] if configured_host else []
-    if configured_host in {"", "host.docker.internal", "localhost", "127.0.0.1"}:
-        if "iperf3-server" not in hosts:
-            hosts.append("iperf3-server")
-    if not hosts:
-        hosts = ["iperf3-server"]
+    # This is an optional internal-Docker diagnostic only. It is never a
+    # substitute for the HP -> ASUS physical-Ethernet experiment measurements.
+    if not settings.enable_internal_iperf3_probe or not configured_host:
+        payload = {
+            "probe_status": "disabled",
+            "measurement_scope": "internal_docker_inference_network",
+            "reason": "internal_probe_not_explicitly_enabled_or_no_host_configured",
+            "server_host": configured_host or None,
+            "source": "internal Docker iPerf3 diagnostic; excluded from physical-LAN research measurements",
+            "measured_at": utcnow().isoformat(),
+        }
+        db.add(Event(trace_id="network_global", event_type="iperf3_network_probe",
+                     occurred_at=utcnow(), payload=payload))
+        await db.commit()
+        return payload
+    hosts = [configured_host]
 
     # Do not add a separate synthetic traffic load while a participant owns the shared gateway.
     active_stream = await redis_client.get("qoe:gateway-network-profile")
@@ -730,33 +742,7 @@ async def export_participant_network_csv(db: AsyncSession = Depends(get_db), adm
     sample_events_by_trace = {}
     for _event in sample_events:
         sample_events_by_trace.setdefault(_event.trace_id, []).append(_event)
-    fields = [
-        "sample_id", "participant_code", "experiment_id", "experiment_name",
-        "assignment_id", "task_code", "trace_id", "request_id", "sampled_at_utc",
-        "adapter_name", "interface_type", "hardware_interface", "link_speed_mbps",
-        "rx_traffic_rate_mbps", "tx_traffic_rate_mbps", "bytes_received_total",
-        "bytes_sent_total", "packets_received", "packets_sent", "errors_in",
-        "errors_out", "drops_in", "drops_out", "wifi_signal_percent", "wifi_channel",
-        "wifi_frequency_band", "wifi_receive_rate_mbps", "wifi_transmit_rate_mbps",
-        "configured_latency_ms", "configured_jitter_ms", "configured_packet_loss_pct",
-        "configured_bandwidth_mbps", "configured_word_delay_ms", "configured_profile_name",
-        "configured_dynamic_profile", "configured_dynamic_stage", "configured_profile_json",
-        "gateway_profile_event_type", "gateway_profile_event_at_utc",
-        "gateway_profile_applied", "gateway_profile_verified",
-        "applied_latency_ms", "applied_jitter_ms", "applied_packet_loss_pct",
-        "applied_bandwidth_mbps", "gateway_profile_verification_json",
-        "gateway_ack_json", "applied_profile_json", "previous_configured_profile_json",
-        "network_mode", "applied_immediately", "will_apply_on_next_response",
-        "dynamic_stage", "elapsed_seconds", "automatic", "word_delay_semantics", "qdisc_start_snapshot_json",
-        "icmp_target_host", "icmp_probes_sent", "icmp_probes_received", "icmp_rtt_mean_ms",
-        "icmp_rtt_min_ms", "icmp_rtt_max_ms", "icmp_rtt_stddev_ms",
-        "icmp_mean_abs_consecutive_rtt_delta_ms", "icmp_packet_loss_pct",
-        "tcp_upload_baseline_mbps", "tcp_download_baseline_mbps",
-        "udp_jitter_baseline_ms", "udp_packet_loss_baseline_pct", "udp_throughput_baseline_mbps",
-        "tcp_upload_near_end_mbps", "tcp_download_near_end_mbps",
-        "udp_jitter_near_end_ms", "udp_packet_loss_near_end_pct", "udp_throughput_near_end_mbps",
-        "payload_json",
-    ]
+    fields = list(PARTICIPANT_NETWORK_EXPORT_FIELDS)
     output = StringIO()
     writer = csv.DictWriter(output, fieldnames=fields, extrasaction="ignore")
     writer.writeheader()
@@ -777,6 +763,8 @@ async def export_participant_network_csv(db: AsyncSession = Depends(get_db), adm
             fallback_config=platform_context.get("configured_network_profile") or {})
         configured = _sample_state["configured_profile"] or (platform_context.get("configured_network_profile") or {})
         profile_event = _sample_state["latest_event_payload"] or (platform_context.get("gateway_profile_event_payload") or {})
+        if _sample_state["configured_profile"] and _sample_state["configured_profile"].get("name"):
+            configured = _sample_state["configured_profile"]
         gateway_ack = _sample_state["gateway_ack"] or (profile_event.get("gateway_ack") or {})
         verification = _sample_state["verification"] or gateway_ack.get("profile_verification") or profile_event.get("network_profile_verification") or {}
         applied_profile = (_sample_state["applied_profile"] if _sample_state["latest_applied_event"] else (gateway_ack.get("profile") or {}) if gateway_ack.get("applied") is True else {})
@@ -788,12 +776,44 @@ async def export_participant_network_csv(db: AsyncSession = Depends(get_db), adm
         end_tcp_up = end_tests.get("tcp_upload") or {}
         end_tcp_down = end_tests.get("tcp_download") or {}
         end_udp = end_tests.get("udp") or {}
+        physical_batches = payload.get("physical_lan_iperf3_samples") or []
+        latest_batch = unwrap_physical_lan_batch(physical_batches[-1]) if physical_batches else {}
+        latest_tests = {row.get("test_name"): row for row in flatten_physical_lan_batch_tests(latest_batch)}
+        latest_tcp_up = latest_tests.get("tcp_upload") or {}
+        latest_tcp_down = latest_tests.get("tcp_download") or {}
+        latest_udp = latest_tests.get("udp") or {}
+        latest_profile = latest_batch.get("profile_application") or {}
+        unique_batch_ids = {unwrap_physical_lan_batch(item).get("batch_id")
+            for item in physical_batches if unwrap_physical_lan_batch(item).get("batch_id")}
         writer.writerow({
-            "sample_id": sample.id, "participant_code": participant_code,
+            "sample_id": sample.id, "session_id": sample.session_id,
+            "participant_code": participant_code,
             "experiment_id": sample.experiment_id, "experiment_name": experiment_name,
             "assignment_id": sample.assignment_id, "task_code": task_code,
             "trace_id": sample.trace_id, "request_id": sample.request_id,
-            "sampled_at_utc": sample.sampled_at.isoformat(),
+            "agent_version": payload.get("agent_version"),
+            "operating_system": payload.get("operating_system"),
+            "sample_interval_seconds": payload.get("sample_interval_seconds"),
+            "interface_count": interface.get("interface_count"),
+            "active_interfaces_json": json.dumps(interface.get("active_interfaces") or [], ensure_ascii=False, default=str),
+            "interface_snapshot_json": json.dumps(interface, ensure_ascii=False, default=str),
+            "primary_interface_is_up": nic.get("is_up"),
+            "primary_interface_link_speed_reported": nic.get("link_speed_reported"),
+            "primary_interface_mtu": nic.get("mtu"),
+            "primary_interface_bytes_sent_delta": nic.get("bytes_sent_delta"),
+            "primary_interface_bytes_received_delta": nic.get("bytes_received_delta"),
+            "primary_interface_measurement_source": interface.get("measurement_source"),
+            "wifi_diagnostics_json": json.dumps(wifi, ensure_ascii=False, default=str),
+            "icmp_burst_json": json.dumps(payload.get("icmp_burst") or {}, ensure_ascii=False, default=str),
+            "icmp_burst_age_seconds": payload.get("icmp_burst_age_seconds"),
+            "active_tests_json": json.dumps(payload.get("active_tests") or {}, ensure_ascii=False, default=str),
+            "active_tests_near_end_json": json.dumps(payload.get("active_tests_near_end") or {}, ensure_ascii=False, default=str),
+            "sampled_at_utc": sample.sampled_at.isoformat() if sample.sampled_at else None,
+            "received_at_utc": sample.received_at.isoformat() if sample.received_at else None,
+            "client_monotonic_ms": payload.get("client_monotonic_ms"),
+            "clock_offset_ms_server_minus_client": _sample_clock.get("offset_ms_server_minus_client"),
+            "clock_uncertainty_ms": _sample_clock.get("uncertainty_ms"),
+            "clock_sync_source": _sample_clock.get("source"),
             "adapter_name": nic.get("name"), "interface_type": nic.get("interface_type"),
             "hardware_interface": nic.get("hardware_interface"),
             "link_speed_mbps": nic.get("link_speed_mbps"),
@@ -804,10 +824,6 @@ async def export_participant_network_csv(db: AsyncSession = Depends(get_db), adm
             "packets_received": nic.get("packets_received"), "packets_sent": nic.get("packets_sent"),
             "errors_in": nic.get("errors_in"), "errors_out": nic.get("errors_out"),
             "drops_in": nic.get("drops_in"), "drops_out": nic.get("drops_out"),
-            "wifi_signal_percent": wifi.get("signal_percent"), "wifi_channel": wifi.get("channel"),
-            "wifi_frequency_band": wifi.get("frequency_band"),
-            "wifi_receive_rate_mbps": wifi.get("receive_rate_mbps"),
-            "wifi_transmit_rate_mbps": wifi.get("transmit_rate_mbps"),
             "configured_latency_ms": configured.get("latency_ms"),
             "configured_jitter_ms": configured.get("jitter_ms"),
             "configured_packet_loss_pct": configured.get("loss_pct"),
@@ -828,6 +844,7 @@ async def export_participant_network_csv(db: AsyncSession = Depends(get_db), adm
             "gateway_profile_verification_json": json.dumps(verification, ensure_ascii=False, default=str),
             "gateway_ack_json": json.dumps(gateway_ack, ensure_ascii=False, default=str) if gateway_ack else None,
             "applied_profile_json": json.dumps(applied_profile, ensure_ascii=False, default=str) if applied_profile else None,
+            "active_network_profile_json": json.dumps(platform_context.get("active_network_profile") or configured, ensure_ascii=False, default=str),
             "previous_configured_profile_json": json.dumps(_sample_state["previous_configured_profile"], ensure_ascii=False, default=str)
                 if _sample_state["previous_configured_profile"] else None,
             "network_mode": profile_event.get("network_mode"),
@@ -856,10 +873,359 @@ async def export_participant_network_csv(db: AsyncSession = Depends(get_db), adm
             "udp_jitter_near_end_ms": end_udp.get("jitter_ms"),
             "udp_packet_loss_near_end_pct": end_udp.get("packet_loss_pct"),
             "udp_throughput_near_end_mbps": end_udp.get("throughput_mbps"),
+            "physical_lan_batch_observation_count": len(physical_batches),
+            "physical_lan_unique_batch_count": len(unique_batch_ids),
+            "physical_lan_latest_batch_id": latest_batch.get("batch_id"),
+            "physical_lan_latest_phase": latest_batch.get("phase"),
+            "physical_lan_latest_profile_name": latest_profile.get("profile_name"),
+            "physical_lan_latest_profile_applied_at_utc": latest_profile.get("profile_applied_at_utc"),
+            "physical_lan_latest_configured_latency_ms": latest_profile.get("latency_ms"),
+            "physical_lan_latest_configured_jitter_ms": latest_profile.get("jitter_ms"),
+            "physical_lan_latest_configured_packet_loss_pct": latest_profile.get("loss_pct"),
+            "physical_lan_latest_configured_bandwidth_mbps": latest_profile.get("bandwidth_mbps"),
+            "physical_lan_tcp_upload_receiver_mbps": latest_tcp_up.get("receiver_throughput_mbps"),
+            "physical_lan_tcp_download_receiver_mbps": latest_tcp_down.get("receiver_throughput_mbps"),
+            "physical_lan_udp_receiver_mbps": latest_udp.get("receiver_throughput_mbps"),
+            "physical_lan_udp_jitter_ms": latest_udp.get("jitter_ms"),
+            "physical_lan_udp_packet_loss_pct": latest_udp.get("packet_loss_pct"),
+            "physical_lan_udp_packets_sent": latest_udp.get("packets_sent"),
+            "physical_lan_udp_packets_received": latest_udp.get("packets_received"),
+            "physical_lan_iperf3_json": json.dumps(physical_batches, ensure_ascii=False, default=str),
+            "sample_source": sample.source,
             "payload_json": json.dumps(payload, ensure_ascii=False, default=str),
         })
     return Response(output.getvalue(), media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="participant-network-measurements.csv"'})
+
+
+@router.get("/export/physical-lan-iperf3.csv")
+async def export_physical_lan_iperf3_csv(db: AsyncSession = Depends(get_db), admin: User = Depends(admin_user)):
+    """Export one row per deduplicated physical-LAN iPerf3 batch/test.
+
+    The dedicated table is reconciled with raw participant sample payloads so
+    batches remain exportable when dedicated persistence was incomplete.
+    """
+    from io import StringIO
+    db_rows = (await db.execute(
+        select(PhysicalLanIperf3Batch, User.participant_code)
+        .join(User, User.id == PhysicalLanIperf3Batch.participant_id)
+        .order_by(PhysicalLanIperf3Batch.measured_at, PhysicalLanIperf3Batch.received_at)
+    )).all()
+    sample_rows = (await db.execute(
+        select(ParticipantNetworkSample, User.participant_code)
+        .join(User, User.id == ParticipantNetworkSample.participant_id)
+        .order_by(ParticipantNetworkSample.sampled_at)
+    )).all()
+    records = merge_physical_lan_batch_sources(db_rows, sample_rows)
+    batch_session_ids = {record.get("session_id") for record in records if record.get("session_id")}
+    batch_sessions = (await db.scalars(select(ParticipantExperimentSession).where(
+        ParticipantExperimentSession.id.in_(batch_session_ids)
+    ))).all() if batch_session_ids else []
+    users = (await db.scalars(select(User))).all()
+    records = resolve_physical_batch_session_metadata(records, batch_sessions,
+        {user.id: user.participant_code or "STAFF" for user in users})
+    fields = [
+        "batch_record_id", "batch_id", "session_id", "experiment_id", "assignment_id",
+        "original_session_metadata_resolved", "participant_code",
+        "phase", "batch_started_at_utc", "batch_finished_at_utc", "test_name",
+        "test_started_at_utc", "test_finished_at_utc", "attribution_status",
+        "attributed_profile", "profile_at_test_start", "profile_at_test_end",
+        "profile_applied_at_utc", "configured_latency_ms", "configured_jitter_ms",
+        "configured_packet_loss_pct", "configured_bandwidth_mbps", "profile_transition_id",
+        "measurement_direction", "test_traffic_direction", "receiver_side", "reverse_mode",
+        "udp_target_mbps", "throughput_mbps",
+        "receiver_throughput_mbps", "sender_throughput_mbps", "jitter_ms", "packet_loss_pct",
+        "packets_sent", "packets_received", "bytes_sent", "bytes_received",
+        "execution_status", "available", "physical_interface_mac", "persistence_status",
+        "dedicated_db_persisted", "dedicated_db_record_count", "dedicated_db_session_ids_json",
+        "batch_record_ids_json", "sample_observation_count", "sample_receipt_session_ids_json",
+        "sample_session_mismatch_observation_count", "session_attribution_source", "session_scope_count",
+        "sample_receipt_timestamps_json", "test_result_json", "batch_payload_json"
+    ]
+    output = StringIO()
+    writer = csv.DictWriter(output, fieldnames=fields, extrasaction="ignore")
+    writer.writeheader()
+    for record in records:
+        profile = record.get("profile_application") or {}
+        for test in flatten_physical_lan_batch_tests(record):
+            writer.writerow({
+                "batch_record_id": record.get("batch_record_id") or "recovered-from-sample-payload",
+                "batch_id": record.get("batch_id"), "session_id": record.get("session_id"),
+                "experiment_id": record.get("experiment_id"), "assignment_id": record.get("assignment_id"),
+                "original_session_metadata_resolved": record.get("original_session_metadata_resolved", False),
+                "participant_code": record.get("participant_code"),
+                "phase": record.get("phase"), "batch_started_at_utc": record.get("batch_started_at_utc"),
+                "batch_finished_at_utc": record.get("batch_finished_at_utc"),
+                "test_name": test.get("test_name"), "test_started_at_utc": test.get("test_started_at_utc"),
+                "test_finished_at_utc": test.get("test_finished_at_utc"),
+                "attribution_status": test.get("attribution_status"),
+                "attributed_profile": test.get("attributed_profile"),
+                "profile_at_test_start": test.get("profile_at_test_start"),
+                "profile_at_test_end": test.get("profile_at_test_end"),
+                "profile_applied_at_utc": profile.get("profile_applied_at_utc") or profile.get("profile_verified_at_utc"),
+                "configured_latency_ms": profile.get("latency_ms"), "configured_jitter_ms": profile.get("jitter_ms"),
+                "configured_packet_loss_pct": profile.get("loss_pct"), "configured_bandwidth_mbps": profile.get("bandwidth_mbps"),
+                "profile_transition_id": test.get("profile_transition_id"),
+                "measurement_direction": record.get("measurement_direction"),
+                "test_traffic_direction": test.get("traffic_direction"),
+                "receiver_side": test.get("receiver_side"), "reverse_mode": test.get("reverse_mode"),
+                "udp_target_mbps": test.get("udp_target_mbps"),
+                "throughput_mbps": test.get("throughput_mbps"),
+                "receiver_throughput_mbps": test.get("receiver_throughput_mbps"),
+                "sender_throughput_mbps": test.get("sender_throughput_mbps"),
+                "jitter_ms": test.get("jitter_ms"), "packet_loss_pct": test.get("packet_loss_pct"),
+                "packets_sent": test.get("packets_sent"), "packets_received": test.get("packets_received"),
+                "bytes_sent": test.get("bytes_sent"), "bytes_received": test.get("bytes_received"),
+                "execution_status": test.get("execution_status"), "available": test.get("available"),
+                "physical_interface_mac": record.get("physical_interface_mac"),
+                "persistence_status": record.get("persistence_status"),
+                "dedicated_db_persisted": record.get("dedicated_db_persisted"),
+                "dedicated_db_record_count": record.get("dedicated_db_record_count"),
+                "dedicated_db_session_ids_json": json.dumps(record.get("dedicated_db_session_ids") or []),
+                "batch_record_ids_json": json.dumps(record.get("batch_record_ids") or []),
+                "sample_observation_count": record.get("sample_observation_count"),
+                "sample_receipt_session_ids_json": json.dumps(record.get("sample_receipt_session_ids") or []),
+                "sample_session_mismatch_observation_count": record.get("sample_session_mismatch_observation_count"),
+                "session_attribution_source": record.get("session_attribution_source"),
+                "session_scope_count": record.get("session_scope_count"),
+                "sample_receipt_timestamps_json": json.dumps(record.get("sample_receipt_timestamps") or []),
+                "test_result_json": json.dumps(test.get("test_result_json") or {}, ensure_ascii=False, default=str),
+                "batch_payload_json": json.dumps(record.get("raw_payload") or {}, ensure_ascii=False, default=str),
+            })
+    return Response(output.getvalue(), media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="physical-lan-iperf3-measurements.csv"'})
+
+
+@router.get("/export/profile-vs-measured.csv")
+async def export_profile_vs_measured_csv(db: AsyncSession = Depends(get_db), admin: User = Depends(admin_user)):
+    """Export the same configured-versus-measured profile summary as the XLSX sheet."""
+    history_rows = []
+    assignments = (await db.scalars(select(Assignment))).all()
+    for assignment in assignments:
+        profile = (assignment.condition or {}).get("network_profile") or {}
+        if profile.get("name"):
+            history_rows.append({
+                "configured_profile_name": profile.get("name"),
+                "configured_latency_ms": profile.get("latency_ms"),
+                "configured_jitter_ms": profile.get("jitter_ms"),
+                "configured_packet_loss_pct": profile.get("loss_pct"),
+                "configured_bandwidth_mbps": profile.get("bandwidth_mbps"),
+            })
+    profile_events = (await db.scalars(select(Event).where(
+        Event.event_type.in_(NETWORK_PROFILE_EVENT_TYPES)
+    ).order_by(Event.occurred_at))).all()
+    for event in profile_events:
+        profile = profile_from_profile_event(event.event_type, event.payload or {})
+        if profile.get("name"):
+            history_rows.append({
+                "configured_profile_name": profile.get("name"),
+                "configured_latency_ms": profile.get("latency_ms"),
+                "configured_jitter_ms": profile.get("jitter_ms"),
+                "configured_packet_loss_pct": profile.get("loss_pct"),
+                "configured_bandwidth_mbps": profile.get("bandwidth_mbps"),
+            })
+    db_rows = (await db.execute(
+        select(PhysicalLanIperf3Batch, User.participant_code)
+        .join(User, User.id == PhysicalLanIperf3Batch.participant_id)
+    )).all()
+    sample_rows = (await db.execute(
+        select(ParticipantNetworkSample, User.participant_code)
+        .join(User, User.id == ParticipantNetworkSample.participant_id)
+    )).all()
+    physical_records = merge_physical_lan_batch_sources(db_rows, sample_rows)
+    batch_session_ids = {record.get("session_id") for record in physical_records if record.get("session_id")}
+    batch_sessions = (await db.scalars(select(ParticipantExperimentSession).where(
+        ParticipantExperimentSession.id.in_(batch_session_ids)
+    ))).all() if batch_session_ids else []
+    users = (await db.scalars(select(User))).all()
+    physical_records = resolve_physical_batch_session_metadata(physical_records, batch_sessions,
+        {user.id: user.participant_code or "STAFF" for user in users})
+    comparison_rows = build_profile_comparison_rows(history_rows, physical_records, sample_rows)
+    fields = [
+        "profile_name", "configured_latency_ms", "configured_jitter_ms",
+        "configured_packet_loss_pct", "configured_bandwidth_mbps",
+        "valid_iperf3_test_count", "transition_overlap_test_count",
+        "tcp_upload_sample_count", "tcp_upload_median_receiver_mbps",
+        "tcp_download_sample_count", "tcp_download_median_receiver_mbps",
+        "udp_sample_count", "udp_median_receiver_mbps", "udp_median_jitter_ms",
+        "udp_median_packet_loss_pct", "icmp_rtt_sample_count", "icmp_rtt_median_ms",
+        "icmp_rtt_mean_ms", "icmp_packet_loss_sample_count",
+        "icmp_packet_loss_median_pct", "comparison_interpretation"
+    ]
+    output = io.StringIO()
+    writer = csv.DictWriter(output, fieldnames=fields, extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(comparison_rows)
+    return Response(output.getvalue(), media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="profile-vs-measured-results.csv"'})
+
+
+async def _load_request_export_context(db: AsyncSession):
+    requests = (await db.scalars(select(ChatRequest).order_by(ChatRequest.started_at))).all()
+    request_ids = [request.id for request in requests]
+    traces = (await db.scalars(select(Trace))).all()
+    snapshots = (await db.scalars(select(ModelSnapshot))).all()
+    assignments = (await db.scalars(select(Assignment))).all()
+    users = (await db.scalars(select(User))).all()
+    events = (await db.scalars(select(Event).where(Event.request_id.in_(request_ids)).order_by(Event.occurred_at))).all() if request_ids else []
+    events_by_request = {}
+    for event in events:
+        events_by_request.setdefault(event.request_id, []).append(event)
+    return (requests, {item.id: item for item in traces},
+            {(item.experiment_id, item.arm): item for item in snapshots},
+            {item.id: item for item in assignments},
+            {item.id: item.participant_code or "STAFF" for item in users}, events_by_request)
+
+
+@router.get("/export/inference-engine-metrics.csv")
+async def export_inference_engine_metrics_csv(db: AsyncSession = Depends(get_db), admin: User = Depends(admin_user)):
+    """Export only server-native inference metrics; no API/browser timing fields."""
+    (requests, traces_by_id, snapshots_by_experiment_arm, assignments_by_id,
+     participant_codes, events_by_request) = await _load_request_export_context(db)
+    fields = [
+        "request_id", "trace_id", "participant_code", "provider", "inference_engine",
+        "engine_version", "model_id", "model_revision", "provider_response_id",
+        "network_profile_name", "configured_latency_ms", "configured_jitter_ms",
+        "configured_packet_loss_pct", "configured_bandwidth_mbps", "metrics_available",
+        "metrics_source", "metrics_unavailable_reason", "engine_ttft_ms",
+        "engine_queue_time_ms", "engine_generation_time_ms",
+        "engine_mean_itl_ms", "engine_mean_inter_token_delay_ms", "engine_tokens_per_second",
+        "engine_scheduled_to_last_token_ms", "engine_queue_to_last_token_ms",
+        "prompt_tokens", "completion_tokens", "total_tokens", "per_token_itl_series_available",
+        "per_token_itl_series_unavailable_reason", "engine_wall_clock_timestamps_available",
+        "engine_wall_clock_timestamp_unavailable_reason", "raw_engine_metrics_json", "metric_semantics_json"
+    ]
+    output = io.StringIO()
+    writer = csv.DictWriter(output, fieldnames=fields, extrasaction="ignore")
+    writer.writeheader()
+    for request in requests:
+        request_events = events_by_request.get(request.id, [])
+        completed = next(((event.payload or {}) for event in reversed(request_events)
+                          if event.event_type == "request_completed"), {})
+        engine = completed.get("inference_engine_metrics") or {}
+        if not engine:
+            engine = normalize_inference_engine_metrics(
+                None, provider=completed.get("provider") or request.provider,
+                model=completed.get("model") or request.provider_model,
+                usage={"prompt_tokens": request.input_tokens, "completion_tokens": request.output_tokens},
+                response_id=completed.get("provider_response_id"),
+            )
+            engine["source"] = "not_collected_pre_patch"
+            engine["engine_name"] = "vLLM" if (completed.get("provider") or request.provider or "").lower() == "vllm" else None
+            engine["unavailable_reason"] = (
+                "Not collected in this historical request before server-native per-request metrics were enabled; "
+                "cannot be reconstructed from API/browser timings."
+            )
+        trace = traces_by_id.get(request.trace_id)
+        snapshot = snapshots_by_experiment_arm.get((trace.experiment_id, trace.model_arm)) if trace else None
+        profile_event = next((event for event in reversed(request_events)
+                              if event.event_type == "response_network_profile_applied"), None)
+        profile = ((profile_event.payload or {}).get("profile") or {}) if profile_event else {}
+        if not profile and trace and trace.assignment_id:
+            assignment = assignments_by_id.get(trace.assignment_id)
+            profile = ((assignment.condition or {}).get("network_profile") or {}) if assignment else {}
+        writer.writerow({
+            "request_id": request.id, "trace_id": request.trace_id,
+            "participant_code": participant_codes.get(request.participant_id, "UNKNOWN"),
+            "provider": completed.get("provider") or (snapshot.provider if snapshot else request.provider),
+            "inference_engine": engine.get("engine_name") or (snapshot.provider if snapshot else request.provider),
+            "engine_version": snapshot.engine_version if snapshot else None,
+            "model_id": completed.get("model") or request.provider_model,
+            "model_revision": snapshot.revision if snapshot else None,
+            "provider_response_id": completed.get("provider_response_id") or engine.get("provider_response_id"),
+            "network_profile_name": profile.get("name"),
+            "configured_latency_ms": profile.get("latency_ms"),
+            "configured_jitter_ms": profile.get("jitter_ms"),
+            "configured_packet_loss_pct": profile.get("loss_pct"),
+            "configured_bandwidth_mbps": profile.get("bandwidth_mbps"),
+            "metrics_available": engine.get("available", False), "metrics_source": engine.get("source"),
+            "metrics_unavailable_reason": engine.get("unavailable_reason"),
+            "engine_ttft_ms": engine.get("time_to_first_token_ms"),
+            "engine_queue_time_ms": engine.get("queue_time_ms"),
+            "engine_generation_time_ms": engine.get("generation_time_ms"),
+            "engine_mean_itl_ms": engine.get("mean_itl_ms"),
+            "engine_mean_inter_token_delay_ms": engine.get("mean_inter_token_delay_ms"),
+            "engine_tokens_per_second": engine.get("tokens_per_second"),
+            "engine_scheduled_to_last_token_ms": engine.get("scheduled_to_last_token_ms"),
+            "engine_queue_to_last_token_ms": engine.get("queue_to_last_token_ms"),
+            "prompt_tokens": engine.get("prompt_tokens"), "completion_tokens": engine.get("completion_tokens"),
+            "total_tokens": engine.get("total_tokens"),
+            "per_token_itl_series_available": engine.get("per_token_inter_token_delay_series_available", False),
+            "per_token_itl_series_unavailable_reason": engine.get("per_token_timing_unavailable_reason"),
+            "engine_wall_clock_timestamps_available": engine.get("engine_wall_clock_timestamps_available", False),
+            "engine_wall_clock_timestamp_unavailable_reason": engine.get("engine_wall_clock_timestamp_unavailable_reason"),
+            "raw_engine_metrics_json": json.dumps(engine.get("raw_metrics"), ensure_ascii=False, default=str),
+            "metric_semantics_json": json.dumps(engine.get("semantics"), ensure_ascii=False, default=str),
+        })
+    return Response(output.getvalue(), media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="inference-engine-metrics.csv"'})
+
+
+@router.get("/export/application-transport-metrics.csv")
+async def export_application_transport_metrics_csv(db: AsyncSession = Depends(get_db), admin: User = Depends(admin_user)):
+    """Export API-observed stream/transport metrics separately from vLLM timings."""
+    (requests, traces_by_id, snapshots_by_experiment_arm, assignments_by_id,
+     participant_codes, events_by_request) = await _load_request_export_context(db)
+    fields = [
+        "request_id", "trace_id", "participant_code", "provider", "model", "request_status",
+        "network_profile_name", "network_profile_applied_at_utc", "api_request_recorded_at_utc",
+        "api_first_content_received_at_utc", "api_provider_request_sent_at_utc",
+        "api_provider_final_usage_received_at_utc", "api_stream_completed_at_utc",
+        "api_observed_provider_ttft_ms", "api_observed_total_time_to_first_output_ms",
+        "api_admission_queue_ms", "api_provider_attempt_duration_ms", "api_visible_stream_duration_ms",
+        "api_e2e_duration_ms", "api_stream_chunk_count", "provider_sse_content_delta_event_count",
+        "api_response_bytes", "api_response_chars", "api_finish_reason",
+        "application_transport_metrics_json", "provider_stream_diagnostic_json"
+    ]
+    output = io.StringIO()
+    writer = csv.DictWriter(output, fieldnames=fields, extrasaction="ignore")
+    writer.writeheader()
+    for request in requests:
+        request_events = events_by_request.get(request.id, [])
+        completed = next(((event.payload or {}) for event in reversed(request_events)
+                          if event.event_type == "request_completed"), {})
+        first = next(((event.payload or {}) for event in reversed(request_events)
+                      if event.event_type == "first_output_received"), {})
+        app_metrics = completed.get("application_transport_metrics") or {}
+        provider_diag = completed.get("provider_stream_diagnostic") or {}
+        profile_event = next((event for event in reversed(request_events)
+                              if event.event_type == "response_network_profile_applied"), None)
+        profile = ((profile_event.payload or {}).get("profile") or {}) if profile_event else {}
+        trace = traces_by_id.get(request.trace_id)
+        if not profile and trace and trace.assignment_id:
+            assignment = assignments_by_id.get(trace.assignment_id)
+            profile = ((assignment.condition or {}).get("network_profile") or {}) if assignment else {}
+        provider_delta_count = provider_diag.get("content_delta_events")
+        if provider_delta_count is None:
+            provider_delta_count = request.chunk_count
+        writer.writerow({
+            "request_id": request.id, "trace_id": request.trace_id,
+            "participant_code": participant_codes.get(request.participant_id, "UNKNOWN"),
+            "provider": completed.get("provider") or request.provider,
+            "model": completed.get("model") or request.provider_model,
+            "request_status": request.status, "network_profile_name": profile.get("name"),
+            "network_profile_applied_at_utc": profile_event.occurred_at.isoformat()
+                if profile_event and profile_event.occurred_at else None,
+            "api_request_recorded_at_utc": request.started_at.isoformat() if request.started_at else None,
+            "api_first_content_received_at_utc": request.first_token_at.isoformat() if request.first_token_at else None,
+            "api_provider_request_sent_at_utc": app_metrics.get("api_provider_request_sent_at_utc"),
+            "api_provider_final_usage_received_at_utc": app_metrics.get("api_provider_final_usage_received_at_utc"),
+            "api_stream_completed_at_utc": app_metrics.get("api_stream_completed_at_utc")
+                or (request.completed_at.isoformat() if request.completed_at else None),
+            "api_observed_provider_ttft_ms": completed.get("provider_ttft_ms", first.get("provider_ttft_ms")),
+            "api_observed_total_time_to_first_output_ms": completed.get("total_time_to_first_output_ms", first.get("total_time_to_first_output_ms")),
+            "api_admission_queue_ms": completed.get("api_admission_queue_ms", request.queue_time_ms),
+            "api_provider_attempt_duration_ms": completed.get("provider_attempt_duration_ms", completed.get("generation_duration_ms")),
+            "api_visible_stream_duration_ms": completed.get("visible_stream_duration_ms"),
+            "api_e2e_duration_ms": request.e2e_latency_ms, "api_stream_chunk_count": request.chunk_count,
+            "provider_sse_content_delta_event_count": provider_delta_count,
+            "api_response_bytes": request.response_bytes, "api_response_chars": request.response_chars,
+            "api_finish_reason": request.finish_reason,
+            "application_transport_metrics_json": json.dumps(app_metrics, ensure_ascii=False, default=str),
+            "provider_stream_diagnostic_json": json.dumps(provider_diag, ensure_ascii=False, default=str),
+        })
+    return Response(output.getvalue(), media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="application-transport-metrics.csv"'})
 
 
 @router.get("/export/participant/{participant_code}.xlsx")

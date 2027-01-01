@@ -77,8 +77,9 @@ class Settings(BaseSettings):
     gateway_token_file: str = "/run/gateway-token/token"
     gateway_ca_bundle: str = ""
     require_gateway: bool = False
-    iperf3_server_host: str = "iperf3-server"
+    iperf3_server_host: str = ""
     iperf3_server_port: int = 5201
+    enable_internal_iperf3_probe: bool = False
     iperf3_udp_bitrate: str = "1M"
     participant_network_iperf3_host: str = ""
     participant_network_iperf3_port: int = 5201

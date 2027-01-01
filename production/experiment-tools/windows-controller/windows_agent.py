@@ -1,4 +1,4 @@
-import hmac, json, os, re, subprocess, threading, time, shutil, urllib.request
+import hmac, json, os, re, subprocess, threading, time, shutil, urllib.request, uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -26,6 +26,7 @@ MANAGER = {
     "outcome": "idle", "stop_reason": None,
     "restart_count": 0, "last_error": None, "stopped_at_epoch": None,
     "iperf3_initial": "not_started", "iperf3_final": "not_started",
+    "iperf3_profile_batches": [],
     "completion_detected_before_deadline": False,
     "completion_remaining_seconds": None,
     "completion_detected_epoch": None,
@@ -36,13 +37,147 @@ MANAGER = {
 IPERF3_LOCK = threading.Lock()
 ALLOWED_PARTICIPANT_IP = "192.168.50.1"
 
-VALUES = {
- "response-profile-1": (30, 8, .2, 10),
- "response-profile-2": (100, 25, .8, 5),
- "response-profile-3": (220, 55, 1.8, 2),
- "response-profile-4": (380, 95, 3.5, 1),
- "response-profile-5": (550, 140, 5, .5),
-}
+
+# Append-only, per-session SoftPerfect profile timeline. Wall-clock timestamps are
+# recorded in UTC; iPerf3 tests are attributed only when their full interval is
+# inside a confirmed profile interval.
+PROFILE_TIMELINE = []
+PROFILE_TIMELINE_LOCK = threading.RLock()
+
+def _utc_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+def begin_profile_transition(profile_name, source, request_context=None):
+    event = {
+        "transition_id": str(uuid.uuid4()),
+        "profile_name": profile_name,
+        "source": source,
+        "transition_started_monotonic_ns": time.monotonic_ns(),
+        "transition_started_at_utc": _utc_iso(),
+        "profile_verified_at_utc": None,
+        "profile_verified_monotonic_ns": None,
+        "transition_status": "pending",
+        "session_id": MANAGER.get("session_id"),
+        "request_id": (request_context or {}).get("request_id"),
+        "request_started_at_utc": (request_context or {}).get("request_started_at_utc"),
+    }
+    with PROFILE_TIMELINE_LOCK:
+        PROFILE_TIMELINE.append(event)
+        if len(PROFILE_TIMELINE) > 2000:
+            del PROFILE_TIMELINE[:-2000]
+    return event
+
+def verify_profile_transition(event):
+    with PROFILE_TIMELINE_LOCK:
+        event["profile_verified_monotonic_ns"] = time.monotonic_ns()
+        event["profile_verified_at_utc"] = _utc_iso()
+        event["transition_status"] = "verified"
+        return event["profile_verified_at_utc"]
+
+def fail_profile_transition(event, error):
+    with PROFILE_TIMELINE_LOCK:
+        event["transition_status"] = "failed"
+        event["transition_failed_at_utc"] = _utc_iso()
+        event["error"] = str(error)[:500]
+
+def _parse_utc_iso(value):
+    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+def classify_iperf3_test(started_at_utc, finished_at_utc,
+                         started_monotonic_ns=None, finished_monotonic_ns=None,
+                         session_id=None):
+    try:
+        test_start_utc = _parse_utc_iso(started_at_utc)
+        test_end_utc = _parse_utc_iso(finished_at_utc)
+        if test_end_utc < test_start_utc:
+            raise ValueError("test end precedes start")
+    except Exception as exc:
+        return {"attribution_status": "unknown", "attributed_profile": None,
+                "profile_at_test_start": None, "profile_at_test_end": None,
+                "attribution_reason": "invalid_test_interval: " + str(exc)[:160]}
+    with PROFILE_TIMELINE_LOCK:
+        timeline = [dict(item) for item in PROFILE_TIMELINE
+                    if session_id is None or item.get("session_id") == session_id]
+
+    use_monotonic = (
+        started_monotonic_ns is not None and finished_monotonic_ns is not None and
+        all(item.get("transition_started_monotonic_ns") is not None for item in timeline)
+    )
+    if use_monotonic:
+        test_start = int(started_monotonic_ns)
+        test_end = int(finished_monotonic_ns)
+        if test_end < test_start:
+            return {"attribution_status": "unknown", "attributed_profile": None,
+                    "profile_at_test_start": None, "profile_at_test_end": None,
+                    "attribution_reason": "monotonic test end precedes start"}
+        get_start = lambda item: int(item["transition_started_monotonic_ns"])
+        get_verified = lambda item: (int(item["profile_verified_monotonic_ns"])
+                                     if item.get("profile_verified_monotonic_ns") is not None else None)
+    else:
+        test_start, test_end = test_start_utc, test_end_utc
+        get_start = lambda item: _parse_utc_iso(item["transition_started_at_utc"])
+        get_verified = lambda item: (_parse_utc_iso(item["profile_verified_at_utc"])
+                                     if item.get("profile_verified_at_utc") else None)
+    timeline.sort(key=get_start)
+
+    def confirmed_profile_at(instant):
+        candidates = []
+        for event in timeline:
+            if event.get("transition_status") != "verified":
+                continue
+            try:
+                verified_at = get_verified(event)
+            except Exception:
+                continue
+            if verified_at is not None and verified_at <= instant:
+                candidates.append((verified_at, event))
+        if not candidates:
+            return None
+        return max(candidates, key=lambda pair: pair[0])[1]
+
+    at_start = confirmed_profile_at(test_start)
+    at_end = confirmed_profile_at(test_end)
+    start_profile = at_start.get("profile_name") if at_start else None
+    end_profile = at_end.get("profile_name") if at_end else None
+
+    # The actual SoftPerfect transition is bounded by command start and
+    # successful status verification. Any overlap is left unassigned.
+    for event in timeline:
+        try:
+            transition_start = get_start(event)
+            transition_end = get_verified(event)
+        except Exception:
+            continue
+        if test_end >= transition_start and (transition_end is None or test_start < transition_end):
+            return {"attribution_status": "transition_overlap", "attributed_profile": None,
+                    "profile_at_test_start": start_profile, "profile_at_test_end": end_profile,
+                    "transition_id": event.get("transition_id"),
+                    "transition_profile": event.get("profile_name"),
+                    "transition_started_at_utc": event.get("transition_started_at_utc"),
+                    "profile_verified_at_utc": event.get("profile_verified_at_utc"),
+                    "attribution_clock_basis": "monotonic_ns" if use_monotonic else "utc_wall_clock",
+                    "attribution_reason": "test interval overlaps a profile transition window"}
+
+    if at_start is None or at_end is None:
+        return {"attribution_status": "unknown", "attributed_profile": None,
+                "profile_at_test_start": start_profile, "profile_at_test_end": end_profile,
+                "attribution_clock_basis": "monotonic_ns" if use_monotonic else "utc_wall_clock",
+                "attribution_reason": "no confirmed profile at one or both test boundaries"}
+    if start_profile != end_profile:
+        return {"attribution_status": "transition_overlap", "attributed_profile": None,
+                "profile_at_test_start": start_profile, "profile_at_test_end": end_profile,
+                "attribution_clock_basis": "monotonic_ns" if use_monotonic else "utc_wall_clock",
+                "attribution_reason": "confirmed profile differs across test interval"}
+    return {"attribution_status": "valid", "attributed_profile": start_profile,
+            "profile_at_test_start": start_profile, "profile_at_test_end": end_profile,
+            "profile_transition_id": at_end.get("transition_id"),
+            "profile_verified_at_utc": at_end.get("profile_verified_at_utc"),
+            "attribution_clock_basis": "monotonic_ns" if use_monotonic else "utc_wall_clock",
+            "attribution_reason": "entire test interval is within a confirmed profile interval"}
+
 
 def cli(*args, timeout=15):
     p = subprocess.run([str(CONSIM), *map(str,args)], capture_output=True, text=True,
@@ -127,6 +262,13 @@ def verify_runtime_adapter(s, adapter):
             + json.dumps(active_adapters)
         )
 
+VALUES = {
+    "response-profile-1": (30, 8, 0.2, 10.0),
+    "response-profile-2": (100, 25, 0.8, 5.0),
+    "response-profile-3": (220, 55, 1.8, 2.0),
+    "response-profile-4": (380, 95, 3.5, 1.0),
+    "response-profile-5": (550, 140, 5.0, 0.5),
+}
 def choose(payload):
     vals = tuple(float(payload.get(k,0)) for k in
                  ("latency_ms","jitter_ms","loss_pct","bandwidth_mbps"))
@@ -135,7 +277,7 @@ def choose(payload):
     if all(abs(v)<1e-5 for v in vals): return "baseline"
     raise ValueError("Only the five configured profiles or zero-valued baseline are allowed")
 
-def apply(name):
+def apply(name, request_context=None):
     global LAST_PROFILE, LAST_OPERATION, STARTED_AT
     if name not in VALUES: raise ValueError("Profile not allowlisted")
     path = PROFILES / (name + ".json")
@@ -148,124 +290,205 @@ def apply(name):
             before = status()
             if active(before):
                 verify_runtime_adapter(before, adapter)
-                rc,out,err,_ = cli("apply",str(path),"--json")
                 op = "apply"
             else:
-                rc,out,err,_ = cli("start",str(path),"--adapter",str(adapter["index"]),
-                                   "--seconds",str(TRIAL_SECONDS),"--json")
                 op = "start"
-            if rc: raise RuntimeError("consim " + op + " failed: " + (err or out))
-            after = status()
-            verify_runtime_adapter(after, adapter)
-            prof = after.get("profile") if isinstance(after.get("profile"),dict) else {}
-            verified = active(after) and int(prof.get("rule_count",0)) == 1
-            if not verified: raise RuntimeError("Engine did not confirm an active run with exactly one rule")
+            transition = begin_profile_transition(name, "participant_profile_request", request_context)
+            try:
+                if op == "apply":
+                    rc,out,err,_ = cli("apply",str(path),"--json")
+                else:
+                    rc,out,err,_ = cli("start",str(path),"--adapter",str(adapter["index"]),
+                                       "--seconds",str(TRIAL_SECONDS),"--json")
+                if rc: raise RuntimeError("consim " + op + " failed: " + (err or out))
+                after = status()
+                verify_runtime_adapter(after, adapter)
+                prof = after.get("profile") if isinstance(after.get("profile"),dict) else {}
+                verified = active(after) and int(prof.get("rule_count",0)) == 1
+                if not verified: raise RuntimeError("Engine did not confirm an active run with exactly one rule")
+            except Exception as exc:
+                fail_profile_transition(transition, exc)
+                raise
             LAST_PROFILE, LAST_OPERATION = name, op
             if op == "start": STARTED_AT = time.time()
-            return {"applied":True,"profile_name":name,"controller":"softperfect-windows-ndis",
+            applied_at = verify_profile_transition(transition)
+            profile_context = {"profile_name": name, "latency_ms": VALUES[name][0], "jitter_ms": VALUES[name][1],
+                "loss_pct": VALUES[name][2], "bandwidth_mbps": VALUES[name][3],
+                "profile_transition_id": transition["transition_id"],
+                "profile_transition_started_at_utc": transition["transition_started_at_utc"],
+                "profile_applied_at_utc": applied_at,
+                "session_id": MANAGER.get("session_id"), "request_id": (request_context or {}).get("request_id"),
+                "request_started_at_utc": (request_context or {}).get("request_started_at_utc"),
+                "profile_verification": "softperfect_status_active_rule_count_1"}
+            threading.Thread(target=run_iperf3_batch, args=("profile_applied", profile_context),
+                name="qoe-iperf3-" + name, daemon=True).start()
+            return {"applied":True,"profile_name":name,"profile_transition_id":transition["transition_id"],
+              "profile_transition_started_at_utc":transition["transition_started_at_utc"],
+              "profile_applied_at_utc":applied_at,
+              "iperf3_triggered":True,"iperf3_trigger":"after_softperfect_verified_apply","controller":"softperfect-windows-ndis",
               "operation":op,"adapter":adapter,"destination":DESTINATION,"direction":"outbound",
               "profile_verification":{"verified":True,"verification_source":"consim status --json",
                  "engine_active":True,"rule_count":1},
               "trial":{"state":"trial","session_limit_seconds":60,"requested_seconds":TRIAL_SECONDS},
               "status":after}
 
-def reset():
+
+def reset(request_context=None, record_transition=False):
     global LAST_PROFILE, LAST_OPERATION, STARTED_AT
     with LOCK:
-        s = status()
-        if active(s):
-            rc,out,err,_ = cli("stop","--json")
-            if rc: raise RuntimeError("consim stop failed: " + (err or out))
-        after = status()
-        if active(after): raise RuntimeError("Engine did not confirm idle after stop")
+        transition = begin_profile_transition("baseline", "participant_baseline_request", request_context) if record_transition else None
+        try:
+            s = status()
+            if active(s):
+                rc,out,err,_ = cli("stop","--json")
+                if rc: raise RuntimeError("consim stop failed: " + (err or out))
+            after = status()
+            if active(after): raise RuntimeError("Engine did not confirm idle after stop")
+        except Exception as exc:
+            if transition is not None:
+                fail_profile_transition(transition, exc)
+            raise
         LAST_PROFILE, LAST_OPERATION, STARTED_AT = None, "stop", None
-        return {"applied":True,"profile_name":"baseline",
+        response = {"applied":True,"profile_name":"baseline",
           "profile_verification":{"verified":True,"verification_source":"consim status --json","engine_idle":True},
           "status":after}
+        if transition is not None:
+            applied_at = verify_profile_transition(transition)
+            profile_context = {"profile_name":"baseline", "latency_ms":0, "jitter_ms":0,
+                "loss_pct":0, "bandwidth_mbps":0,
+                "profile_transition_id":transition["transition_id"],
+                "profile_transition_started_at_utc":transition["transition_started_at_utc"],
+                "profile_applied_at_utc":applied_at, "session_id":MANAGER.get("session_id"),
+                "request_id":(request_context or {}).get("request_id"),
+                "request_started_at_utc":(request_context or {}).get("request_started_at_utc"),
+                "profile_verification":"softperfect_status_engine_idle_baseline"}
+            threading.Thread(target=run_iperf3_batch, args=("profile_applied", profile_context),
+                name="qoe-iperf3-baseline-transition", daemon=True).start()
+            response.update({"profile_transition_id":transition["transition_id"],
+                "profile_transition_started_at_utc":transition["transition_started_at_utc"],
+                "profile_applied_at_utc":applied_at,"iperf3_triggered":True})
+        return response
 
 
 
-def run_iperf3_batch(phase):
-    """Run a bounded HP-egress -> ASUS-ingress TCP/UDP batch and relay its JSON."""
+def udp_target_for_profile(profile_context):
+    """Choose an offered UDP load above the configured cap where possible."""
+    try:
+        cap_mbps = float((profile_context or {}).get("bandwidth_mbps") or 0)
+    except (TypeError, ValueError):
+        cap_mbps = 0.0
+    return max(1.0, min(20.0, cap_mbps * 2.0)) if cap_mbps > 0 else 20.0
+
+
+def run_iperf3_batch(phase, profile_context=None):
+    """Run timestamped physical-Ethernet iPerf3 tests and relay raw results."""
+    profile_context = dict(profile_context or {})
+    is_profile = phase == "profile_applied"
     state_key = "iperf3_initial" if phase == "session_start" else "iperf3_final"
-    if not IPERF3_LOCK.acquire(timeout=10):
-        outcome = {"available": False, "reason": "iperf3_batch_lock_timeout", "phase": phase}
+    if not IPERF3_LOCK.acquire(timeout=60):
+        outcome = {"available": False, "relay_accepted": False, "reason": "iperf3_batch_lock_timeout",
+                   "phase": phase, "profile": profile_context}
         with MANAGER_LOCK:
-            MANAGER[state_key] = outcome
+            if is_profile: MANAGER.setdefault("iperf3_profile_batches", []).append(outcome)
+            else: MANAGER[state_key] = outcome
         return outcome
     try:
         with MANAGER_LOCK:
-            current_state = MANAGER.get(state_key)
-            if current_state not in ("running", "not_started"):
-                return current_state
+            if not is_profile and MANAGER.get(state_key) not in ("running", "not_started"):
+                return MANAGER.get(state_key)
         executable = shutil.which("iperf3.exe") or shutil.which("iperf3")
-        if not executable:
-            result = {"available": False, "reason": "iperf3_not_found_on_hp_path"}
-            with MANAGER_LOCK:
-                MANAGER["iperf3_final" if phase != "session_start" else "iperf3_initial"] = result
-            return result
-        tests = [
+        with MANAGER_LOCK:
+            batch_session_id = MANAGER.get("session_id")
+        batch_id = str(uuid.uuid4())
+        batch_started = _utc_iso()
+        results = {}
+        # Offer UDP at twice the configured cap (bounded to 1–20 Mbps).
+        # Baseline has no configured cap, so use 20 Mbps as the reference load.
+        udp_target_mbps = udp_target_for_profile(profile_context)
+        test_specs = [
             ("tcp_upload", []),
             ("tcp_download", ["-R"]),
-            ("udp", ["-u", "-b", "1M"]),
+            ("udp", ["-u", "-b", f"{udp_target_mbps:g}M"]),
         ]
-        results = {}
-        for name, extra in tests:
-            cmd = [
-                executable, "-c", DESTINATION, "-B", "192.168.50.2",
-                "-p", "5201", "-t", "3", "-J", *extra
-            ]
+        for name, extra in test_specs:
+            if not executable:
+                results[name] = {"available": False, "reason": "iperf3_not_found_on_hp_path",
+                                 "execution_status": "not_run"}
+                continue
+            test_started = _utc_iso()
+            test_started_monotonic_ns = time.monotonic_ns()
+            cmd = [executable, "-c", DESTINATION, "-B", "192.168.50.2", "-p", "5201", "-t", "3", "-J", *extra]
             try:
-                proc = subprocess.run(
-                    cmd, capture_output=True, text=True, timeout=8,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                )
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10,
+                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 raw = (proc.stdout or "").strip()
-                try:
-                    parsed = json.loads(raw) if raw else None
-                except json.JSONDecodeError:
-                    parsed = None
-                results[name] = {
-                    "available": proc.returncode == 0 and isinstance(parsed, dict),
-                    "exit_code": proc.returncode,
-                    "result": parsed,
-                    "stderr": (proc.stderr or "").strip()[:1200],
-                }
+                try: parsed = json.loads(raw) if raw else None
+                except json.JSONDecodeError: parsed = None
+                test_finished = _utc_iso()
+                test_finished_monotonic_ns = time.monotonic_ns()
+                attribution = classify_iperf3_test(test_started, test_finished,
+                                                   test_started_monotonic_ns, test_finished_monotonic_ns,
+                                                   batch_session_id)
+                results[name] = {"available": proc.returncode == 0 and isinstance(parsed, dict),
+                                 "execution_status": "completed" if proc.returncode == 0 else "failed",
+                                 "exit_code": proc.returncode, "started_at_utc": test_started,
+                                 "finished_at_utc": test_finished,
+                                 "started_monotonic_ns": test_started_monotonic_ns,
+                                 "finished_monotonic_ns": test_finished_monotonic_ns, **attribution,
+                                 "result": parsed, "stderr": (proc.stderr or "").strip()[:1200]}
             except Exception as exc:
-                results[name] = {"available": False, "reason": str(exc)[:500]}
-        payload = {
-            "schema_version": 1,
-            "source": "hp_windows_iperf3_client",
-            "client": {"bind_ip": "192.168.50.2"},
-            "server": {"bind_ip": DESTINATION, "port": 5201},
-            "measurement": {
-                "phase": phase,
-                "measured_at_utc": datetime.now(timezone.utc).isoformat(),
-                "measurement_direction": "HP_egress_to_ASUS_ingress",
-                "tests": results,
-            },
-        }
-        encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        request = urllib.request.Request(
-            "http://192.168.50.1:5202/iperf3",
-            data=encoded,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
+                test_finished = _utc_iso()
+                test_finished_monotonic_ns = time.monotonic_ns()
+                attribution = classify_iperf3_test(test_started, test_finished,
+                                                   test_started_monotonic_ns, test_finished_monotonic_ns,
+                                                   batch_session_id)
+                results[name] = {"available": False, "execution_status": "failed",
+                                 "started_at_utc": test_started, "finished_at_utc": test_finished,
+                                 "started_monotonic_ns": test_started_monotonic_ns,
+                                 "finished_monotonic_ns": test_finished_monotonic_ns,
+                                 **attribution, "reason": str(exc)[:500]}
+        batch_finished = _utc_iso()
+        payload = {"schema_version": 1, "source": "hp_windows_iperf3_client", "batch_id": batch_id,
+                   "client": {"bind_ip": "192.168.50.2"}, "server": {"bind_ip": DESTINATION, "port": 5201},
+                   "profile_application": profile_context,
+                   "udp_target_mbps": udp_target_mbps,
+                   "measurement": {"session_id": batch_session_id, "phase": phase, "batch_started_at_utc": batch_started,
+                                   "measured_at_utc": batch_started,
+                                   "batch_timestamp_semantics": "batch_started_at_utc_only; use each test started_at_utc and finished_at_utc for measurement timing",
+                                   "batch_finished_at_utc": batch_finished,
+                                   "measurement_direction": "HP_egress_to_ASUS_ingress",
+                                   "physical_interface_mac": EXPECTED_MAC, "tests": results}}
+        outcome = {"available": False, "relay_accepted": False, "phase": phase, "batch_id": batch_id,
+                   "udp_target_mbps": udp_target_mbps,
+                   "profile": profile_context, "batch_started_at_utc": batch_started,
+                   "batch_finished_at_utc": batch_finished,
+                   "tests": {k: v.get("available", False) for k, v in results.items()},
+                   "test_attribution": {k: {"status": v.get("attribution_status"),
+                                           "profile": v.get("attributed_profile")}
+                                       for k, v in results.items()}}
         try:
-            with urllib.request.urlopen(request, timeout=8) as response:
-                relay_status = int(response.status)
-            outcome = {"available": True, "phase": phase, "relay_status": relay_status,
-                       "tests": {k: v.get("available", False) for k, v in results.items()}}
+            req = urllib.request.Request("http://192.168.50.1:5202/iperf3",
+                data=json.dumps(payload, separators=(",", ":")).encode(),
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=12) as response:
+                outcome["relay_status"] = int(response.status)
+                outcome["relay_accepted"] = int(response.status) == 202
+            outcome["available"] = bool(executable) and all(v.get("available", False) for v in results.values()) and outcome["relay_accepted"]
+            if not outcome["relay_accepted"]:
+                outcome["reason"] = "asus_relay_did_not_confirm_queue_acceptance"
         except Exception as exc:
-            outcome = {"available": False, "phase": phase, "reason": "asus_relay_delivery_failed",
-                       "detail": str(exc)[:500],
-                       "tests": {k: v.get("available", False) for k, v in results.items()}}
+            outcome["reason"] = "asus_relay_delivery_failed"
+            outcome["detail"] = str(exc)[:500]
         with MANAGER_LOCK:
-            MANAGER["iperf3_final" if phase != "session_start" else "iperf3_initial"] = outcome
+            if is_profile:
+                MANAGER.setdefault("iperf3_profile_batches", []).append(outcome)
+                MANAGER["iperf3_profile_batches"] = MANAGER["iperf3_profile_batches"][-100:]
+            else:
+                MANAGER[state_key] = outcome
         return outcome
     finally:
         IPERF3_LOCK.release()
+
 
 def _parse_epoch(value):
     if not isinstance(value, str) or not value.strip():
@@ -278,7 +501,12 @@ def _parse_epoch(value):
 
 def manager_snapshot():
     with MANAGER_LOCK:
-        return dict(MANAGER)
+        snapshot = dict(MANAGER)
+    with PROFILE_TIMELINE_LOCK:
+        current_session_id = snapshot.get("session_id")
+        snapshot["profile_timeline"] = [dict(item) for item in PROFILE_TIMELINE
+                                        if item.get("session_id") == current_session_id]
+    return snapshot
 
 
 def _stop_manager_engine():
@@ -312,6 +540,18 @@ def start_experiment_session(payload):
             if time.monotonic() < previous_deadline:
                 raise RuntimeError("Another participant experiment session is already managed")
         _stop_manager_engine()
+        with PROFILE_TIMELINE_LOCK:
+            baseline_mono = time.monotonic_ns()
+            baseline_at = _utc_iso()
+            PROFILE_TIMELINE.append({
+                "transition_id": str(uuid.uuid4()), "profile_name": "baseline",
+                "source": "experiment_session_start_baseline",
+                "transition_started_at_utc": baseline_at,
+                "transition_started_monotonic_ns": baseline_mono,
+                "profile_verified_at_utc": baseline_at,
+                "profile_verified_monotonic_ns": baseline_mono,
+                "transition_status": "verified", "session_id": session_id,
+            })
         MANAGER.update({
             "active": True, "session_id": session_id,
             "started_at_epoch": started, "deadline_epoch": deadline_epoch,
@@ -320,6 +560,7 @@ def start_experiment_session(payload):
             "outcome": "running", "stop_reason": None,
             "restart_count": 0, "last_error": None, "stopped_at_epoch": None,
             "iperf3_initial": "running", "iperf3_final": "not_started",
+            "iperf3_profile_batches": [],
             "completion_detected_before_deadline": False,
             "completion_remaining_seconds": None,
             "completion_detected_epoch": None,
@@ -327,7 +568,11 @@ def start_experiment_session(payload):
             "completed_assignments": 0,
             "total_assignments": 0,
         })
-    threading.Thread(target=run_iperf3_batch, args=("session_start",),
+    baseline_context = {"profile_name": "baseline", "latency_ms": 0, "jitter_ms": 0,
+        "loss_pct": 0, "bandwidth_mbps": 0, "profile_applied_at_utc": baseline_at,
+        "profile_verification": "softperfect_status_engine_idle_baseline",
+        "session_id": session_id}
+    threading.Thread(target=run_iperf3_batch, args=("session_start", baseline_context),
                      name="qoe-iperf3-baseline", daemon=True).start()
     return {"accepted": True, "already_active": False, "manager": manager_snapshot()}
 
@@ -440,17 +685,23 @@ def _start_last_profile_after_trial():
     if not path.is_file():
         raise RuntimeError("Last selected profile file is missing")
     adapter = check_adapter()
-    rc, out, err, _ = cli(
-        "start", str(path), "--adapter", str(adapter["index"]),
-        "--seconds", str(TRIAL_SECONDS), "--json"
-    )
-    if rc:
-        raise RuntimeError("SoftPerfect trial restart failed: " + (err or out))
-    after = status()
-    verify_runtime_adapter(after, adapter)
-    profile = after.get("profile") if isinstance(after.get("profile"), dict) else {}
-    if not active(after) or int(profile.get("rule_count", 0)) != 1:
-        raise RuntimeError("SoftPerfect did not confirm the restarted profile")
+    transition = begin_profile_transition(LAST_PROFILE, "automatic_softperfect_trial_restart")
+    try:
+        rc, out, err, _ = cli(
+            "start", str(path), "--adapter", str(adapter["index"]),
+            "--seconds", str(TRIAL_SECONDS), "--json"
+        )
+        if rc:
+            raise RuntimeError("SoftPerfect trial restart failed: " + (err or out))
+        after = status()
+        verify_runtime_adapter(after, adapter)
+        profile = after.get("profile") if isinstance(after.get("profile"), dict) else {}
+        if not active(after) or int(profile.get("rule_count", 0)) != 1:
+            raise RuntimeError("SoftPerfect did not confirm the restarted profile")
+    except Exception as exc:
+        fail_profile_transition(transition, exc)
+        raise
+    verify_profile_transition(transition)
     LAST_OPERATION = "automatic_trial_restart"
     STARTED_AT = time.time()
     return True
@@ -572,14 +823,17 @@ class Handler(BaseHTTPRequestHandler):
         try:
             n=int(self.headers.get("Content-Length","0"))
             if n<2 or n>4096: raise ValueError("Invalid request size")
-            name=choose(json.loads(self.rfile.read(n)))
+            profile_payload=json.loads(self.rfile.read(n))
+            if not isinstance(profile_payload, dict):
+                raise ValueError("Profile request must be a JSON object")
+            name=choose(profile_payload)
             if name=="baseline":
                 with MANAGER_LOCK:
                     if not MANAGER["active"]:
                         return self.send_json(409,{"applied":False,"error":"No active participant experiment session"})
-                    result=reset()
+                    result=reset(profile_payload, record_transition=True)
             else:
-                result=apply(name)
+                result=apply(name, profile_payload)
             return self.send_json(200,result)
         except ValueError as e: return self.send_json(400,{"applied":False,"error":str(e)})
         except Exception as e: return self.send_json(503,{"applied":False,"error":str(e)})

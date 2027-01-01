@@ -23,6 +23,7 @@ services:
       - --block-size
       - "16"
       - --disable-log-requests
+      - --enable-per-request-metrics
       - --api-key
       - ${LLM_API_KEY:?Set LLM_API_KEY}
       - --dtype
@@ -73,6 +74,7 @@ services:
       - --block-size
       - "16"
       - --disable-log-requests
+      - --enable-per-request-metrics
       - --api-key
       - ${SLM_API_KEY:?Set SLM_API_KEY}
       - --dtype

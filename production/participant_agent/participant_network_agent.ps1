@@ -302,6 +302,66 @@ $LanRelayListener = $null
 $LanRelayPending = $null
 $LanRelayQueue = [System.Collections.Generic.Queue[object]]::new()
 
+# Durable append-only relay spool. HTTP 202 is returned only after a batch has
+# been flushed to disk. Entries remain pending until the backend confirms the
+# exact batch IDs were committed to PhysicalLanIperf3Batch.
+$LanRelaySpoolRoot = Join-Path $env:ProgramData "LLM-QoE-Participant-Agent"
+$LanRelaySpoolPath = Join-Path $LanRelaySpoolRoot "physical-iperf3-pending.jsonl"
+$LanRelayAckPath = Join-Path $LanRelaySpoolRoot "physical-iperf3-acknowledged.jsonl"
+New-Item -ItemType Directory -Path $LanRelaySpoolRoot -Force | Out-Null
+$LanRelayAcked = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+if (Test-Path -LiteralPath $LanRelayAckPath) {
+    foreach ($ackLine in Get-Content -LiteralPath $LanRelayAckPath -ErrorAction SilentlyContinue) {
+        if ([string]::IsNullOrWhiteSpace($ackLine)) { continue }
+        try {
+            $ack = $ackLine | ConvertFrom-Json -ErrorAction Stop
+            if ($ack.batch_id) { [void]$LanRelayAcked.Add([string]$ack.batch_id) }
+        } catch { Write-Warning "Ignoring malformed iPerf3 spool acknowledgement line." }
+    }
+}
+if (Test-Path -LiteralPath $LanRelaySpoolPath) {
+    foreach ($spoolLine in Get-Content -LiteralPath $LanRelaySpoolPath -ErrorAction SilentlyContinue) {
+        if ([string]::IsNullOrWhiteSpace($spoolLine)) { continue }
+        try {
+            $entry = $spoolLine | ConvertFrom-Json -ErrorAction Stop
+            $batchId = [string]$entry.measurement.batch_id
+            if ($batchId -and -not $LanRelayAcked.Contains($batchId)) {
+                $LanRelayQueue.Enqueue($entry)
+            }
+        } catch { Write-Warning "Ignoring malformed iPerf3 durable-spool line." }
+    }
+}
+
+function Write-LanRelaySpool([object]$Entry) {
+    $line = ConvertTo-Json -InputObject $Entry -Depth 20 -Compress
+    $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($line + [Environment]::NewLine)
+    $stream = [System.IO.File]::Open($LanRelaySpoolPath, [System.IO.FileMode]::Append,
+        [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+    try {
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush($true)
+    } finally { $stream.Dispose() }
+}
+
+function Write-LanRelayAcknowledgements([string[]]$BatchIds) {
+    if (-not $BatchIds -or $BatchIds.Count -eq 0) { return }
+    $stream = [System.IO.File]::Open($LanRelayAckPath, [System.IO.FileMode]::Append,
+        [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+    try {
+        foreach ($batchId in ($BatchIds | Select-Object -Unique)) {
+            $line = ConvertTo-Json -InputObject ([ordered]@{
+                batch_id = $batchId
+                acknowledged_at_utc = [DateTimeOffset]::UtcNow.ToString("o")
+            }) -Compress
+            $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($line + [Environment]::NewLine)
+            $stream.Write($bytes, 0, $bytes.Length)
+            [void]$LanRelayAcked.Add($batchId)
+        }
+        $stream.Flush($true)
+    } finally { $stream.Dispose() }
+}
+
 function Send-LanRelayHttpResponse([System.Net.Sockets.NetworkStream]$Stream, [int]$StatusCode, [string]$Reason, [string]$Body) {
     $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($Body)
     $crlf = [string][char]13 + [string][char]10
@@ -347,7 +407,7 @@ function Invoke-LanRelayTcpClient([System.Net.Sockets.TcpClient]$Client) {
         if ($headersIn.ContainsKey("transfer-encoding")) { throw "Transfer-Encoding is not supported." }
         $contentLength = 0
         if (-not [int]::TryParse([string]$headersIn["content-length"], [ref]$contentLength) -or $contentLength -lt 0) { throw "Invalid Content-Length." }
-        if ($contentLength -gt 32768) { $status = 413; $reason = "Payload Too Large"; throw "Request body exceeds 32768 bytes." }
+        if ($contentLength -gt 262144) { $status = 413; $reason = "Payload Too Large"; throw "Request body exceeds 262144 bytes." }
         $bodyOffset = $all.Length - $headerEnd
         $bodyBuffer = New-Object byte[] $contentLength
         $copyCount = [math]::Min($bodyOffset, $contentLength)
@@ -363,13 +423,18 @@ function Invoke-LanRelayTcpClient([System.Net.Sockets.TcpClient]$Client) {
         if ($incoming.schema_version -ne 1 -or $incoming.source -ne "hp_windows_iperf3_client" -or $incoming.client.bind_ip -ne $LanRelayAllowedPeer -or $incoming.server.bind_ip -ne $LanRelayBindAddress) {
             $status = 422; $reason = "Unprocessable Entity"; throw "Relay payload did not match expected schema or endpoints."
         }
-        $LanRelayQueue.Enqueue([ordered]@{
+        $relayEntry = [ordered]@{
             source = "hp_windows_iperf3_client"
             received_by_asus_at_utc = [DateTimeOffset]::UtcNow.ToString("o")
             remote_peer_ip = $remoteAddress
             measurement = $incoming
-        })
-        $status = 202; $reason = "Accepted"; $responseBody = '{"accepted":true}'
+        }
+        # Persist before acknowledging HP. If disk persistence fails, return 500
+        # and let the HP controller retry instead of losing a 202-accepted batch.
+        $status = 500; $reason = "Internal Server Error"
+        Write-LanRelaySpool $relayEntry
+        $LanRelayQueue.Enqueue($relayEntry)
+        $status = 202; $reason = "Accepted"; $responseBody = '{"accepted":true,"durable":true}'
     } catch {
         if ($status -eq 400) { Write-Warning "Rejected HP iPerf3 relay request: $($_.Exception.Message)" }
     } finally {
@@ -597,7 +662,8 @@ while ([DateTime]::UtcNow -lt $ExpiresAt) {
     }
 
     $LanIperf3Batch = @()
-    while ($LanRelayQueue.Count -gt 0) {
+    # Bound each API request while allowing queued batches to drain after recovery.
+    while ($LanRelayQueue.Count -gt 0 -and $LanIperf3Batch.Count -lt 6) {
         $LanIperf3Batch += $LanRelayQueue.Dequeue()
     }
     $ContainsFinalIperf3 = $false
@@ -611,7 +677,7 @@ while ([DateTime]::UtcNow -lt $ExpiresAt) {
     $now = [DateTimeOffset]::UtcNow
     $nowMonoMs = [System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency
     $Sample = [ordered]@{
-        agent_version = "1.3.0-direct-ethernet-only"
+        agent_version = "1.4.0-direct-ethernet-durable-iperf3-spool"
         operating_system = [System.Environment]::OSVersion.VersionString
         sampled_at = $now.ToString("o")
         client_monotonic_ms = [math]::Round($nowMonoMs, 3)
@@ -627,8 +693,19 @@ while ([DateTime]::UtcNow -lt $ExpiresAt) {
 
     $Body = @{ sample = $Sample } | ConvertTo-Json -Depth 10 -Compress
     try {
-        $null = Invoke-RestMethod -Uri "$BaseUrl/api/participant/network-agent/samples" `
+        $uploadResponse = Invoke-RestMethod -Uri "$BaseUrl/api/participant/network-agent/samples" `
             -Method Post -ContentType "application/json" -Headers $Headers -Body $Body -TimeoutSec 15
+        $expectedBatchIds = @($LanIperf3Batch | ForEach-Object {
+            if ($_.measurement -and $_.measurement.batch_id) { [string]$_.measurement.batch_id }
+        } | Where-Object { $_ } | Select-Object -Unique)
+        if ($expectedBatchIds.Count -gt 0) {
+            $persistedBatchIds = @($uploadResponse.physical_lan_iperf3_batch_ids | ForEach-Object { [string]$_ })
+            $missingBatchIds = @($expectedBatchIds | Where-Object { $_ -notin $persistedBatchIds })
+            if ($uploadResponse.physical_lan_iperf3_persistence_verified -ne $true -or $missingBatchIds.Count -gt 0) {
+                throw "Backend did not confirm durable persistence for every physical iPerf3 batch. Pending batch count: $($missingBatchIds.Count)."
+            }
+            Write-LanRelayAcknowledgements $expectedBatchIds
+        }
         if ($Sample.Contains("active_tests_near_end")) { $FinalTestsUploaded = $true }
         $SampleCount++
         $Primary = $Sample.interface.primary_interface

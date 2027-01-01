@@ -14,12 +14,17 @@ from redis.exceptions import RedisError
 from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_LATEST
 from .config import settings
 from .db import Base, engine, get_db, SessionLocal
-from .models import User, Experiment, Task, Assignment, Trace, ChatRequest, Questionnaire, RubricScore, Event, ModelSnapshot, StudyTaskSession, ParticipantExperimentSession, ParticipantNetworkSample, uid, utcnow
+from .models import User, Experiment, Task, Assignment, Trace, ChatRequest, Questionnaire, RubricScore, Event, ModelSnapshot, StudyTaskSession, ParticipantExperimentSession, ParticipantNetworkSample, PhysicalLanIperf3Batch, uid, utcnow
 from .security import hash_password, verify_password, create_access_token, current_user, admin_user
 from .schemas import LoginIn, ParticipantCreate, TaskSeedIn, RandomizeIn, ChatIn, EventIn, QuestionnaireIn, RubricScoreIn, ModelFreezeIn, PrepareIn, ConsentIn
 from .telemetry import record_event
 from .protocol import NASA_TLX, P852_QOE, NETWORK_PROFILES, CONSENT_SUMMARY
 from .study_assets import discover_behaviour_profiles, database_task_records, asset_status, extract_task_stages, extract_final_reflection, build_stage_system_prompt, task_has_final_reflection
+from .research_export import (normalize_inference_engine_metrics, unwrap_physical_lan_batch,
+    merge_physical_lan_batch_sources, flatten_physical_lan_batch_tests,
+    profile_from_profile_event, PARTICIPANT_NETWORK_EXPORT_FIELDS,
+    build_profile_comparison_rows, resolve_physical_batch_session_metadata,
+    build_data_validation_rows)
 
 class DirectParticipantAssignmentIn(BaseModel):
     participant_id: str = Field(min_length=1, max_length=40)
@@ -1344,8 +1349,8 @@ async def receive_participant_network_agent_sample(
     sample = body.get("sample")
     if not isinstance(sample, dict):
         raise HTTPException(422, "sample must be a JSON object")
-    if len(json.dumps(sample, ensure_ascii=False, default=str).encode("utf-8")) > 32768:
-        raise HTTPException(413, "Network sample is too large")
+    if len(json.dumps(sample, ensure_ascii=False, default=str).encode("utf-8")) > 1048576:
+        raise HTTPException(413, "Network sample exceeds the 1 MiB limit")
     sampled_at_raw = sample.get("sampled_at")
     try:
         sampled_at = datetime.fromisoformat(str(sampled_at_raw).replace("Z", "+00:00"))
@@ -1383,6 +1388,106 @@ async def receive_participant_network_agent_sample(
         "gateway_profile_event_payload": application_event.payload if application_event else None,
         "condition_source": "participant_assignment_and_latest_gateway_event",
     }
+    # Persist each HP physical-LAN iPerf3 batch in a dedicated idempotent table.
+    # The participant sample retains the original batch JSON. A unique
+    # (session_id, batch_id) constraint prevents retry duplication.
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+    physical_batches = sample_payload.get("physical_lan_iperf3_samples") or []
+    if not isinstance(physical_batches, list):
+        raise HTTPException(422, "physical_lan_iperf3_samples must be a list")
+    batch_inserted = 0
+    batch_duplicates = 0
+    persisted_batch_keys = []
+    skipped_batch_session_references = []
+    batch_session_cache = {str(session.id): session}
+    seen_batch_keys = set()
+    batch_id_original_sessions = {}
+    for batch in physical_batches:
+        if not isinstance(batch, dict):
+            continue
+        measurement = (
+            batch.get("measurement")
+            if isinstance(batch.get("measurement"), dict)
+            else {}
+        )
+        inner_measurement = (
+            measurement.get("measurement")
+            if isinstance(measurement.get("measurement"), dict)
+            else {}
+        )
+
+        batch_id = str(
+            batch.get("batch_id")
+            or measurement.get("batch_id")
+            or ""
+        ).strip()
+
+        if not batch_id:
+            continue
+
+        profile_application = (measurement.get("profile_application")
+            if isinstance(measurement.get("profile_application"), dict) else {})
+        embedded_session_id = (inner_measurement.get("session_id")
+            or profile_application.get("session_id") or measurement.get("session_id"))
+        embedded_session_key = str(embedded_session_id) if embedded_session_id else str(session.id)
+        if embedded_session_key not in batch_session_cache:
+            batch_session_cache[embedded_session_key] = await db.get(
+                ParticipantExperimentSession, embedded_session_key)
+        batch_session = batch_session_cache[embedded_session_key]
+        prior_batch_session = batch_id_original_sessions.get(batch_id)
+        if prior_batch_session and prior_batch_session != embedded_session_key:
+            skipped_batch_session_references.append({
+                "batch_id": batch_id, "embedded_session_id": embedded_session_key,
+                "reason": "same_batch_id_referenced_with_conflicting_original_session_ids",
+            })
+            continue
+        batch_id_original_sessions[batch_id] = embedded_session_key
+        if (not batch_session or batch_session.participant_id != user.id):
+            # Keep the complete batch in the committed participant sample payload,
+            # but never attach a stale/foreign batch to the current session.
+            skipped_batch_session_references.append({
+                "batch_id": batch_id,
+                "embedded_session_id": embedded_session_id,
+                "reason": "original_session_not_found_or_not_owned_by_authenticated_participant",
+            })
+            continue
+
+        batch_key = (str(batch_session.id), batch_id)
+        if batch_key in seen_batch_keys:
+            batch_duplicates += 1
+            continue
+        seen_batch_keys.add(batch_key)
+        persisted_batch_keys.append(batch_key)
+        measured_at = None
+        measured_raw = (
+            inner_measurement.get("measured_at_utc")
+            or batch.get("received_by_asus_at_utc")
+            or batch.get("received_at_utc")
+        )
+        if measured_raw:
+            try:
+                measured_at = _aware_utc(datetime.fromisoformat(str(measured_raw).replace("Z", "+00:00")))
+            except (TypeError, ValueError):
+                measured_at = None
+        stmt = pg_insert(PhysicalLanIperf3Batch).values(
+            session_id=batch_session.id, experiment_id=batch_session.experiment_id,
+            participant_id=user.id, assignment_id=batch_session.active_assignment_id, batch_id=batch_id,
+            phase=str(inner_measurement.get("phase") or "")[:40] or None,
+            measured_at=measured_at, received_at=utcnow(), payload=batch,
+        ).on_conflict_do_nothing(index_elements=["session_id", "batch_id"])
+        result = await db.execute(stmt)
+        if result.rowcount == 1:
+            batch_inserted += 1
+        else:
+            batch_duplicates += 1
+
+    sample_payload["physical_lan_iperf3_persistence"] = {
+        "deduplication_key": "(original_measurement_session_id, batch_id)",
+        "persisted_batch_keys": [{"session_id": sid, "batch_id": bid}
+                                  for sid, bid in sorted(set(persisted_batch_keys))],
+        "skipped_batch_session_references": skipped_batch_session_references,
+        "skipped_batches_remain_in_raw_sample_payload": True,
+    }
     row = ParticipantNetworkSample(
         session_id=session.id,
         experiment_id=session.experiment_id,
@@ -1398,7 +1503,39 @@ async def receive_participant_network_agent_sample(
     session.agent_last_seen_at = utcnow()
     db.add(row)
     await db.commit()
-    return {"accepted": True, "sample_id": row.id}
+    unique_batch_keys = sorted(set(persisted_batch_keys))
+    verified_batch_keys = []
+    for batch_session_id, batch_id in unique_batch_keys:
+        exists = await db.scalar(select(func.count(PhysicalLanIperf3Batch.id)).where(
+            PhysicalLanIperf3Batch.session_id == batch_session_id,
+            PhysicalLanIperf3Batch.batch_id == batch_id,
+        ))
+        if int(exists or 0) > 0:
+            verified_batch_keys.append((batch_session_id, batch_id))
+    persisted_batch_count = len(verified_batch_keys)
+    persistence_verified = persisted_batch_count == len(unique_batch_keys)
+    if not persistence_verified:
+        # The sample row is already committed. Retrying remains safe because the
+        # batch table has a session-scoped unique key and the raw sample is durable.
+        raise HTTPException(503, "Physical iPerf3 batch persistence could not be verified; retry required")
+    return {
+        "accepted": True,
+        "sample_id": row.id,
+        "physical_lan_iperf3_batches_inserted": batch_inserted,
+        "physical_lan_iperf3_batches_duplicate": batch_duplicates,
+        "physical_lan_iperf3_batches_persisted": persisted_batch_count,
+        "physical_lan_iperf3_batch_ids": sorted({bid for _, bid in unique_batch_keys}),
+        "physical_lan_iperf3_batch_session_keys": [
+            {"session_id": sid, "batch_id": bid} for sid, bid in unique_batch_keys
+        ],
+        "physical_lan_iperf3_batches_skipped_unowned_or_missing_session": len(skipped_batch_session_references),
+        "physical_lan_iperf3_skipped_batch_details": skipped_batch_session_references,
+        "physical_lan_iperf3_raw_sample_payload_persisted": True,
+        "physical_lan_iperf3_batch_persistence_status": (
+            "verified" if not skipped_batch_session_references else "partial_raw_payload_preserved"
+        ),
+        "physical_lan_iperf3_persistence_verified": True,
+    }
 
 
 @app.post("/api/participant/study-task/start")
@@ -1852,11 +1989,16 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
         response_chars = 0
         output_tokens = 0
         input_tokens = 0
+        provider_usage_seen = False
         finish_reason = None
         provider_ttft_ms = None
         queue_ms = 0.0
         provider_attempt_duration_ms = None
         visible_stream_duration_ms = None
+        inference_engine_metrics = None
+        provider_response_id = None
+        provider_request_sent_at_utc = None
+        provider_final_usage_received_at_utc = None
         try:
             await network_lock_obj.extend(3600, replace_ttl=True)
             # Select one profile for this response. The Redis lease above serializes
@@ -1996,6 +2138,11 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                         actual_model = candidate["model"]
                         candidate_started = time.perf_counter()
                         candidate_first = None
+                        candidate_native_metrics = None
+                        candidate_response_id = None
+                        candidate_metrics_received_at_utc = None
+                        candidate_request_sent_at_utc = None
+                        candidate_final_usage_received_at_utc = None
                         provider_http_diagnostic = None
                         provider_stream_diagnostic = {
                             "data_events": 0, "json_events": 0, "choice_events": 0,
@@ -2063,6 +2210,7 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                             await session.commit()
 
                         try:
+                            candidate_request_sent_at_utc = utcnow().isoformat()
                             async with client.stream(
                                 "POST", candidate["base_url"].rstrip("/") + "/chat/completions",
                                 json=payload, headers=provider_headers
@@ -2140,9 +2288,22 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                                                 }
                                                 raise RuntimeError("PROVIDER_STREAM_ERROR")
                                             usage = packet.get("usage") if isinstance(packet, dict) else None
+                                            if isinstance(packet, dict) and packet.get("id"):
+                                                candidate_response_id = str(packet.get("id"))[:200]
                                             if isinstance(usage, dict):
+                                                provider_usage_seen = True
                                                 output_tokens = int(usage.get("completion_tokens") or output_tokens)
                                                 input_tokens = int(usage.get("prompt_tokens") or input_tokens)
+                                                candidate_final_usage_received_at_utc = utcnow().isoformat()
+                                            native_metrics = packet.get("metrics") if isinstance(packet, dict) else None
+                                            if isinstance(native_metrics, dict):
+                                                candidate_metrics_received_at_utc = utcnow().isoformat()
+                                                candidate_native_metrics = normalize_inference_engine_metrics(
+                                                    native_metrics, provider=actual_provider, model=actual_model,
+                                                    usage=usage, response_id=candidate_response_id,
+                                                    stream_delta_event_count=provider_stream_diagnostic.get("content_delta_events", 0),
+                                                    metrics_received_at_utc=candidate_metrics_received_at_utc,
+                                                )
                                             choices = packet.get("choices") or [] if isinstance(packet, dict) else []
                                             if choices:
                                                 provider_stream_diagnostic["choice_events"] += 1
@@ -2234,6 +2395,17 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
 
                             candidate_duration_ms = (time.perf_counter() - candidate_started) * 1000
                             provider_attempt_duration_ms = candidate_duration_ms
+                            provider_response_id = candidate_response_id
+                            provider_request_sent_at_utc = candidate_request_sent_at_utc
+                            provider_final_usage_received_at_utc = candidate_final_usage_received_at_utc
+                            inference_engine_metrics = candidate_native_metrics or normalize_inference_engine_metrics(
+                                None, provider=actual_provider, model=actual_model,
+                                usage={"prompt_tokens": input_tokens or None,
+                                       "completion_tokens": output_tokens or None},
+                                response_id=candidate_response_id,
+                                stream_delta_event_count=provider_stream_diagnostic.get("content_delta_events", 0),
+                                metrics_received_at_utc=candidate_metrics_received_at_utc,
+                            )
                             candidate_ttft_ms = ((candidate_first - candidate_started) * 1000
                                                   if candidate_first is not None else None)
                             provider_parameters_applied = {k: v for k, v in payload.items()
@@ -2398,7 +2570,24 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                         "response_chars": response_chars,
                         "chunk_events": chunk_records,
                     }, request_id, user.id)
+                    _application_transport_metrics = {
+                        "api_admission_queue_ms": queue_ms,
+                        "api_provider_request_sent_at_utc": provider_request_sent_at_utc,
+                        "api_provider_final_usage_received_at_utc": provider_final_usage_received_at_utc,
+                        "api_stream_completed_at_utc": rr.completed_at.isoformat() if rr.completed_at else None,
+                        "api_observed_first_content_delay_ms": provider_ttft_ms,
+                        "api_observed_provider_attempt_duration_ms": provider_attempt_duration_ms,
+                        "api_observed_visible_stream_duration_ms": visible_stream_duration_ms,
+                        "api_observed_mean_sse_content_event_gap_ms": itl,
+                        "api_observed_content_delta_event_count": len(chunk_records),
+                        "api_observed_end_to_end_ms": e2e,
+                        "api_observed_response_bytes": response_bytes,
+                        "api_observed_response_chars": response_chars,
+                    }
                     await record_event(session, trace.id, "request_completed", {
+                        "inference_engine_metrics": inference_engine_metrics,
+                        "application_transport_metrics": _application_transport_metrics,
+                        "provider_response_id": provider_response_id,
                         "provider_ttft_ms": provider_ttft_ms,
                         "total_time_to_first_output_ms": (first - start) * 1000 if first else None,
                         "api_admission_queue_ms": queue_ms,
@@ -2411,6 +2600,8 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                         "mean_inter_stream_event_gap_ms": itl,
                         "tpot_ms": tpot,
                         "output_tokens": output_tokens,
+                        "output_tokens_source": "provider_usage.completion_tokens" if provider_usage_seen else "unavailable_provider_usage_not_returned",
+                        "provider_usage_received": provider_usage_seen,
                         "finish_reason": finish_reason,
                         "provider": actual_provider,
                         "model": actual_model,
@@ -2424,12 +2615,12 @@ async def chat_stream(body: ChatIn, db: AsyncSession=Depends(get_db), user: User
                             "gateway_ack": acknowledgement,
                         },
                         "provider_parameters_applied": provider_parameters_applied,
-                        "ttft_semantics": "successful_provider_attempt_start_to_first_content_excludes_admission_queue_and_failed_primary_attempts",
-                        "itl_measurement": "inter-SSE-output event gaps; token-level only when provider emits one token per event",
-                        "tpot_measurement": "post-first-content stream duration divided by provider completion tokens minus one",
+                        "ttft_semantics": "LEGACY API-observed delay from provider HTTP attempt start to first visible content; not vLLM engine TTFT",
+                        "itl_measurement": "LEGACY API-observed mean inter-SSE-content-event gap; not token-level ITL",
+                        "tpot_measurement": "estimated value: post-first-content visible stream duration divided by max(provider-reported completion tokens minus one, 1); not server token timestamps",
                     }, request_id, user.id)
                     await session.commit()
-                yield f"event: completed\ndata: {json.dumps({'request_id':request_id,'trace_id':trace.id,'server_ttft_ms':provider_ttft_ms,'provider_ttft_ms':provider_ttft_ms,'total_time_to_first_output_ms':(first-start)*1000 if first else None,'queue_time_ms':queue_ms,'server_e2e_latency_ms':e2e,'provider_attempt_duration_ms':provider_attempt_duration_ms,'generation_duration_ms':provider_attempt_duration_ms,'visible_stream_duration_ms':visible_stream_duration_ms,'output_tokens_per_second':output_rate,'output_rate_semantics':'provider-reported completion tokens divided by successful provider attempt duration; may include hidden reasoning tokens in reasoning models','itl_mean_ms':itl,'tpot_ms':tpot,'output_tokens':output_tokens,'chunk_count':len(chunk_records),'response_bytes':response_bytes,'response_chars':response_chars,'finish_reason':finish_reason,'provider':actual_provider,'model':actual_model,'llm_config':llm_config,'llm_config_source':llm_config_source,'network_profile':active_profile,'gateway_network_apply':{'network_profile_applied':True,'gateway_profile_verified':True,'network_mode':'gateway-egress-only','gateway_ack':acknowledgement},'provider_parameters_applied':provider_parameters_applied,'itl_measurement':'inter-SSE-output event gaps; token-level only when provider emits one token per event','tpot_measurement':'post-first-content stream duration divided by provider completion tokens minus one','status':'completed'})}\n\n"
+                yield f"event: completed\ndata: {json.dumps({'request_id':request_id,'trace_id':trace.id,'server_ttft_ms':provider_ttft_ms,'provider_ttft_ms':provider_ttft_ms,'total_time_to_first_output_ms':(first-start)*1000 if first else None,'queue_time_ms':queue_ms,'server_e2e_latency_ms':e2e,'provider_attempt_duration_ms':provider_attempt_duration_ms,'generation_duration_ms':provider_attempt_duration_ms,'visible_stream_duration_ms':visible_stream_duration_ms,'output_tokens_per_second':output_rate,'output_rate_semantics':'provider-reported completion tokens divided by successful provider attempt duration; may include hidden reasoning tokens in reasoning models','itl_mean_ms':itl,'tpot_ms':tpot,'output_tokens':output_tokens,'chunk_count':len(chunk_records),'response_bytes':response_bytes,'response_chars':response_chars,'finish_reason':finish_reason,'provider':actual_provider,'model':actual_model,'llm_config':llm_config,'llm_config_source':llm_config_source,'network_profile':active_profile,'gateway_network_apply':{'network_profile_applied':True,'gateway_profile_verified':True,'network_mode':'gateway-egress-only','gateway_ack':acknowledgement},'provider_parameters_applied':provider_parameters_applied,'inference_engine_metrics':inference_engine_metrics,'application_transport_metrics':_application_transport_metrics,'provider_response_id':provider_response_id,'itl_measurement':'legacy API-observed inter-SSE-content-event gaps; not token-level ITL','tpot_measurement':'legacy estimate from visible stream duration; not engine-native generation time','status':'completed'})}\n\n"
         except asyncio.CancelledError:
             await _persist_failure(request_id, trace.id, user.id, "CLIENT_CANCELLED", "".join(response_parts))
             raise
@@ -3074,22 +3265,13 @@ async def export_study_workbook(
         def payload_of(item):
             return (item.payload or {}) if item is not None else {}
 
-        def configured_from(payload):
-            for key in ("new_configured_profile", "configured_network_profile", "network_profile",
-                        "configured_profile", "requested_profile"):
-                value = payload.get(key)
-                if isinstance(value, dict) and value:
-                    return value
-            # `profile` is accepted only for the initial network_profile_applied event;
-            # do not confuse arbitrary gateway status/profile data with configured settings.
-            if payload.get("event_type") == "network_profile_applied":
-                value = payload.get("profile")
-                if isinstance(value, dict) and value:
-                    return value
-            return None
+        def configured_from(event):
+            payload = payload_of(event)
+            value = profile_from_profile_event(event.event_type, payload)
+            return value or None
 
-        configured_event = next((item for item in reversed(ordered) if configured_from(payload_of(item))), None)
-        configured = configured_from(payload_of(configured_event)) if configured_event else None
+        configured_event = next((item for item in reversed(ordered) if configured_from(item)), None)
+        configured = configured_from(configured_event) if configured_event else None
         if not configured:
             configured = fallback_config if isinstance(fallback_config, dict) else {}
 
@@ -3102,7 +3284,8 @@ async def export_study_workbook(
 
         ack_event = next((item for item in reversed(ordered)
                           if ack_of(payload_of(item)) or "gateway_profile_applied" in payload_of(item)
-                          or "network_profile_applied" in payload_of(item)), None)
+                          or "network_profile_applied" in payload_of(item)
+                          or item.event_type == "response_network_profile_applied"), None)
         ack_payload = payload_of(ack_event)
         latest_ack = ack_of(ack_payload)
 
@@ -3120,14 +3303,16 @@ async def export_study_workbook(
         applied_event = next((item for item in reversed(ordered)
                               if ack_of(payload_of(item)).get("applied") is True
                               or payload_of(item).get("gateway_profile_applied") is True
-                              or payload_of(item).get("network_profile_applied") is True), None)
+                              or payload_of(item).get("network_profile_applied") is True
+                              or item.event_type == "response_network_profile_applied"), None)
         applied_payload = payload_of(applied_event)
         applied_ack = ack_of(applied_payload)
         is_reset_event = bool(applied_event and applied_event.event_type in {
             "network_profile_reset", "network_profile_reset_unverified"
         })
         applied_profile = (applied_ack.get("profile") or applied_payload.get("applied_profile") or
-                           (applied_payload.get("profile") if applied_payload.get("event_type") == "network_profile_applied" else {}) or {})
+                           (applied_payload.get("profile") if applied_event and applied_event.event_type in
+                            {"network_profile_applied", "response_network_profile_applied"} else {}) or {})
         if is_reset_event and not isinstance(applied_profile, dict):
             applied_profile = {"name": "baseline", "latency_ms": 0, "jitter_ms": 0,
                                "loss_pct": 0, "bandwidth_mbps": 0, "word_delay_ms": 0}
@@ -3135,7 +3320,9 @@ async def export_study_workbook(
             applied_profile = {"name": "baseline", **applied_profile}
 
         gateway_applied = None
-        if ack_event is not None:
+        if applied_event is not None and applied_event.event_type == "response_network_profile_applied":
+            gateway_applied = True
+        elif ack_event is not None:
             gateway_applied = ack_payload.get("gateway_profile_applied",
                 ack_payload.get("network_profile_applied", latest_ack.get("applied")))
         gateway_verified = None
@@ -3343,6 +3530,117 @@ async def export_study_workbook(
                            snap.revision, snap.engine_version, (snap.config or {}).get("provenance_status"),
                            (snap.config or {}).get("weights_immutable"), snap.config_sha256,
                            snap.frozen_at.isoformat() if snap.frozen_at else None])
+    # Server-native inference metrics are intentionally isolated from API/browser/network timing.
+    inference_sheet = wb.create_sheet("Inference Engine Metrics")
+    inference_headers = [
+        "request_id", "trace_id", "participant_code", "provider", "inference_engine",
+        "engine_version", "model_id", "model_revision", "provider_response_id",
+        "network_profile_name", "configured_latency_ms", "configured_jitter_ms",
+        "configured_packet_loss_pct", "configured_bandwidth_mbps", "metrics_available",
+        "metrics_source", "metrics_unavailable_reason", "engine_ttft_ms",
+        "engine_queue_time_ms", "engine_generation_time_ms",
+        "engine_mean_itl_ms", "engine_mean_inter_token_delay_ms", "engine_tokens_per_second",
+        "engine_scheduled_to_last_token_ms", "engine_queue_to_last_token_ms",
+        "prompt_tokens", "completion_tokens", "total_tokens", "per_token_itl_series_available",
+        "per_token_itl_series_unavailable_reason", "engine_wall_clock_timestamps_available",
+        "engine_wall_clock_timestamp_unavailable_reason", "raw_engine_metrics_json", "metric_semantics_json"
+    ]
+    inference_sheet.append(inference_headers)
+
+    # Keep API/application timings in a separate worksheet. These values must not
+    # be mistaken for vLLM's server-native inference timing metrics.
+    application_sheet = wb.create_sheet("Application Transport Metrics")
+    application_headers = [
+        "request_id", "trace_id", "participant_code", "provider", "model", "request_status",
+        "network_profile_name", "network_profile_applied_at_utc", "api_request_recorded_at_utc",
+        "api_first_content_received_at_utc", "api_provider_request_sent_at_utc",
+        "api_provider_final_usage_received_at_utc", "api_stream_completed_at_utc",
+        "api_observed_provider_ttft_ms", "api_observed_total_time_to_first_output_ms",
+        "api_admission_queue_ms", "api_provider_attempt_duration_ms", "api_visible_stream_duration_ms",
+        "api_e2e_duration_ms", "api_stream_chunk_count", "provider_sse_content_delta_event_count",
+        "api_response_bytes", "api_response_chars", "api_finish_reason",
+        "application_transport_metrics_json", "provider_stream_diagnostic_json"
+    ]
+    application_sheet.append(application_headers)
+
+    _snapshot_by_experiment_arm = {(snap.experiment_id, snap.arm): snap for snap in snapshots}
+    _trace_by_id_for_inference = {trace.id: trace for trace in traces}
+    for _req in requests:
+        _req_events = events_by_request.get(_req.id, [])
+        _completed = next(((ev.payload or {}) for ev in reversed(_req_events)
+                           if ev.event_type == "request_completed"), {})
+        _first = next(((ev.payload or {}) for ev in reversed(_req_events)
+                       if ev.event_type == "first_output_received"), {})
+        _queued = next(((ev.payload or {}) for ev in reversed(_req_events)
+                        if ev.event_type == "request_queued"), {})
+        _engine = _completed.get("inference_engine_metrics") or {}
+        if not _engine:
+            _engine = normalize_inference_engine_metrics(
+                None, provider=_completed.get("provider") or _req.provider,
+                model=_completed.get("model") or _req.provider_model,
+                usage={"prompt_tokens": _req.input_tokens, "completion_tokens": _req.output_tokens},
+                response_id=_completed.get("provider_response_id"),
+            )
+            _engine["source"] = "not_collected_pre_patch"
+            _engine["engine_name"] = "vLLM" if (_completed.get("provider") or _req.provider or "").lower() == "vllm" else None
+            _engine["unavailable_reason"] = (
+                "Not collected in this historical request before server-native per-request metrics were enabled; "
+                "cannot be reconstructed from API/browser timings."
+            )
+        _app = _completed.get("application_transport_metrics") or {}
+        _provider_diag = _completed.get("provider_stream_diagnostic") or {}
+        _trace = _trace_by_id_for_inference.get(_req.trace_id)
+        _snapshot = (_snapshot_by_experiment_arm.get((_trace.experiment_id, _trace.model_arm))
+                     if _trace else None)
+        _profile_event = next((ev for ev in reversed(_req_events)
+                               if ev.event_type == "response_network_profile_applied"), None)
+        _profile = ((_profile_event.payload or {}).get("profile") or {}) if _profile_event else {}
+        if not _profile:
+            _assignment = await db.get(Assignment, _trace.assignment_id) if _trace and _trace.assignment_id else None
+            _profile = ((_assignment.condition or {}).get("network_profile") or {}) if _assignment else {}
+        _provider = _completed.get("provider") or (_snapshot.provider if _snapshot else _req.provider)
+        _model = _completed.get("model") or _req.provider_model
+        inference_sheet.append([
+            _req.id, _req.trace_id, participant_codes.get(_req.participant_id, "UNKNOWN"),
+            _provider, _engine.get("engine_name") or (_snapshot.provider if _snapshot else _provider),
+            _snapshot.engine_version if _snapshot else None, _model, _snapshot.revision if _snapshot else None,
+            _completed.get("provider_response_id") or _engine.get("provider_response_id"),
+            _profile.get("name"), _profile.get("latency_ms"), _profile.get("jitter_ms"),
+            _profile.get("loss_pct"), _profile.get("bandwidth_mbps"), _engine.get("available", False),
+            _engine.get("source"), _engine.get("unavailable_reason"),
+            _engine.get("time_to_first_token_ms"), _engine.get("queue_time_ms"), _engine.get("generation_time_ms"),
+            _engine.get("mean_itl_ms"), _engine.get("mean_inter_token_delay_ms"),
+            _engine.get("tokens_per_second"), _engine.get("scheduled_to_last_token_ms"),
+            _engine.get("queue_to_last_token_ms"), _engine.get("prompt_tokens"),
+            _engine.get("completion_tokens"), _engine.get("total_tokens"),
+            _engine.get("per_token_inter_token_delay_series_available", False),
+            _engine.get("per_token_timing_unavailable_reason"),
+            _engine.get("engine_wall_clock_timestamps_available", False),
+            _engine.get("engine_wall_clock_timestamp_unavailable_reason"),
+            json.dumps(_engine.get("raw_metrics"), ensure_ascii=False, default=str),
+            json.dumps(_engine.get("semantics"), ensure_ascii=False, default=str),
+        ])
+        _provider_ttft = _completed.get("provider_ttft_ms", _first.get("provider_ttft_ms"))
+        _provider_delta_count = _provider_diag.get("content_delta_events")
+        if _provider_delta_count is None:
+            _provider_delta_count = _req.chunk_count
+        application_sheet.append([
+            _req.id, _req.trace_id, participant_codes.get(_req.participant_id, "UNKNOWN"),
+            _provider, _model, _req.status, _profile.get("name"),
+            _profile_event.occurred_at.isoformat() if _profile_event and _profile_event.occurred_at else None,
+            _req.started_at.isoformat() if _req.started_at else None,
+            _req.first_token_at.isoformat() if _req.first_token_at else None,
+            _app.get("api_provider_request_sent_at_utc"),
+            _app.get("api_provider_final_usage_received_at_utc"),
+            _app.get("api_stream_completed_at_utc") or (_req.completed_at.isoformat() if _req.completed_at else None),
+            _provider_ttft, _completed.get("total_time_to_first_output_ms", _first.get("total_time_to_first_output_ms")),
+            _completed.get("api_admission_queue_ms", _req.queue_time_ms),
+            _completed.get("provider_attempt_duration_ms", _completed.get("generation_duration_ms")),
+            _completed.get("visible_stream_duration_ms"), _req.e2e_latency_ms,
+            _req.chunk_count, _provider_delta_count, _req.response_bytes, _req.response_chars,
+            _req.finish_reason, json.dumps(_app, ensure_ascii=False, default=str),
+            json.dumps(_provider_diag, ensure_ascii=False, default=str),
+        ])
     instruction_sheet = wb.create_sheet("Experiment Instructions")
     instruction_sheet.append(["experiment_id", "experiment_name", "instruction_filename", "instruction_sha256", "chunk_number", "instruction_text"])
     experiment_rows = (await db.scalars(select(Experiment).order_by(Experiment.created_at))).all()
@@ -3404,6 +3702,104 @@ async def export_study_workbook(
             json.dumps(sample_payload, ensure_ascii=False, default=str)
         ])
 
+    # One normalized row per physical-LAN iPerf3 batch/test. This is the
+    # authoritative export view; unlike sample-level convenience columns it
+    # retains every batch and each test's own profile attribution/timestamps.
+    physical_batch_query = select(PhysicalLanIperf3Batch, User.participant_code).join(
+        User, User.id == PhysicalLanIperf3Batch.participant_id
+    ).order_by(PhysicalLanIperf3Batch.measured_at, PhysicalLanIperf3Batch.received_at)
+    # Load all physical batches before filtering by the batch's embedded original
+    # session. Older exports may have stored a replayed spool batch under the
+    # later receipt session's experiment/assignment.
+    physical_batch_rows = (await db.execute(physical_batch_query)).all()
+    physical_batch_recovery_sample_rows = (await db.execute(
+        select(ParticipantNetworkSample, User.participant_code)
+        .join(User, User.id == ParticipantNetworkSample.participant_id)
+        .order_by(ParticipantNetworkSample.sampled_at)
+    )).all()
+    physical_lan_sheet = wb.create_sheet("Physical LAN iPerf3 Batches")
+    physical_lan_headers = [
+        "batch_record_id", "batch_id", "session_id", "experiment_id", "assignment_id",
+        "participant_code", "original_session_metadata_resolved", "phase", "batch_started_at_utc", "batch_finished_at_utc", "test_name",
+        "test_started_at_utc", "test_finished_at_utc", "attribution_status",
+        "attributed_profile", "profile_at_test_start", "profile_at_test_end",
+        "profile_applied_at_utc", "configured_latency_ms", "configured_jitter_ms",
+        "configured_packet_loss_pct", "configured_bandwidth_mbps",
+        "profile_transition_id", "udp_target_mbps",
+        "throughput_mbps", "receiver_throughput_mbps", "sender_throughput_mbps",
+        "jitter_ms", "packet_loss_pct", "packets_sent", "packets_received",
+        "bytes_sent", "bytes_received", "execution_status", "available",
+        "measurement_direction", "test_traffic_direction", "receiver_side", "reverse_mode",
+        "physical_interface_mac", "test_result_json", "batch_payload_json",
+        "persistence_status", "dedicated_db_persisted", "dedicated_db_record_count",
+        "dedicated_db_session_ids_json", "batch_record_ids_json", "sample_observation_count",
+        "sample_receipt_session_ids_json", "sample_session_mismatch_observation_count",
+        "session_attribution_source", "session_scope_count", "sample_receipt_timestamps_json"
+    ]
+    physical_lan_sheet.append(physical_lan_headers)
+    # Reconcile dedicated batch-table rows with every raw batch occurrence retained
+    # in participant sample payloads. Deduplicate by (session_id, batch_id), but
+    # retain retry/receipt counts as provenance.
+    physical_batch_records = merge_physical_lan_batch_sources(physical_batch_rows, physical_batch_recovery_sample_rows)
+    _batch_session_ids = {record.get("session_id") for record in physical_batch_records if record.get("session_id")}
+    _batch_session_rows = (await db.scalars(select(ParticipantExperimentSession).where(
+        ParticipantExperimentSession.id.in_(_batch_session_ids)
+    ))).all() if _batch_session_ids else []
+    physical_batch_records = resolve_physical_batch_session_metadata(
+        physical_batch_records, _batch_session_rows,
+        {user.id: user.participant_code or "STAFF" for user in people},
+    )
+    if experiment_id:
+        physical_batch_records = [record for record in physical_batch_records
+                                  if record.get("experiment_id") == experiment_id]
+    if task_id:
+        _batch_assignment_ids = {record.get("assignment_id") for record in physical_batch_records
+                                 if record.get("assignment_id")}
+        _batch_assignments = (await db.scalars(select(Assignment).where(
+            Assignment.id.in_(_batch_assignment_ids)
+        ))).all() if _batch_assignment_ids else []
+        _batch_task_by_assignment = {item.id: item.task_id for item in _batch_assignments}
+        physical_batch_records = [record for record in physical_batch_records
+            if _batch_task_by_assignment.get(record.get("assignment_id")) == task_id]
+    for batch_record in physical_batch_records:
+        measurement = batch_record.get("measurement") or {}
+        profile = batch_record.get("profile_application") or {}
+        for test_row in flatten_physical_lan_batch_tests(batch_record):
+            physical_lan_sheet.append([
+                batch_record.get("batch_record_id") or "recovered-from-sample-payload",
+                batch_record.get("batch_id"), batch_record.get("session_id"),
+                batch_record.get("experiment_id"), batch_record.get("assignment_id"),
+                batch_record.get("participant_code") or "UNKNOWN",
+                batch_record.get("original_session_metadata_resolved", False), batch_record.get("phase"), batch_record.get("batch_started_at_utc"),
+                batch_record.get("batch_finished_at_utc"), test_row.get("test_name"),
+                test_row.get("test_started_at_utc"), test_row.get("test_finished_at_utc"),
+                test_row.get("attribution_status"), test_row.get("attributed_profile"),
+                test_row.get("profile_at_test_start"), test_row.get("profile_at_test_end"),
+                profile.get("profile_applied_at_utc") or profile.get("profile_verified_at_utc"),
+                profile.get("latency_ms"), profile.get("jitter_ms"), profile.get("loss_pct"),
+                profile.get("bandwidth_mbps"), test_row.get("profile_transition_id"),
+                test_row.get("udp_target_mbps"), test_row.get("throughput_mbps"),
+                test_row.get("receiver_throughput_mbps"), test_row.get("sender_throughput_mbps"),
+                test_row.get("jitter_ms"), test_row.get("packet_loss_pct"),
+                test_row.get("packets_sent"), test_row.get("packets_received"),
+                test_row.get("bytes_sent"), test_row.get("bytes_received"),
+                test_row.get("execution_status"), test_row.get("available"),
+                batch_record.get("measurement_direction"), test_row.get("traffic_direction"),
+                test_row.get("receiver_side"), test_row.get("reverse_mode"),
+                batch_record.get("physical_interface_mac"),
+                json.dumps(test_row.get("test_result_json") or {}, ensure_ascii=False, default=str),
+                json.dumps(batch_record.get("raw_payload") or {}, ensure_ascii=False, default=str),
+                batch_record.get("persistence_status"), batch_record.get("dedicated_db_persisted"),
+                batch_record.get("dedicated_db_record_count"),
+                json.dumps(batch_record.get("dedicated_db_session_ids") or [], ensure_ascii=False),
+                json.dumps(batch_record.get("batch_record_ids") or [], ensure_ascii=False),
+                batch_record.get("sample_observation_count"),
+                json.dumps(batch_record.get("sample_receipt_session_ids") or [], ensure_ascii=False),
+                batch_record.get("sample_session_mismatch_observation_count"),
+                batch_record.get("session_attribution_source"), batch_record.get("session_scope_count"),
+                json.dumps(batch_record.get("sample_receipt_timestamps") or [], ensure_ascii=False),
+            ])
+
     # RESEARCH_EXPORT_NETWORK_TRACEABILITY_V1
     _profile_event_types = {"response_network_profile_applied", "network_profile_applied", "baseline_only_no_gateway",
         "network_profile_changed", "network_profile_changed_during_stream", "network_profile_changed_during_task",
@@ -3461,7 +3857,7 @@ async def export_study_workbook(
             continue
         _c = (_p.get("new_configured_profile") or _p.get("configured_network_profile") or
               _p.get("network_profile") or _p.get("configured_profile") or _p.get("requested_profile") or
-              (_p.get("profile") if _e.event_type == "network_profile_applied" else {}) or {})
+              (_p.get("profile") if _e.event_type in {"network_profile_applied", "response_network_profile_applied"} else {}) or {})
         _c = _c if isinstance(_c, dict) else {}
         _prev = _p.get("previous_configured_profile") or _p.get("failed_configured_profile") or {}
         _prev = _prev if isinstance(_prev, dict) else {}
@@ -3469,8 +3865,10 @@ async def export_study_workbook(
         _ack = _ack if isinstance(_ack, dict) else {}
         _v = _p.get("network_profile_verification") or _p.get("profile_verification") or _ack.get("profile_verification") or {}
         _v = _v if isinstance(_v, dict) else {}
-        if _ack.get("applied") is True or _p.get("gateway_profile_applied") is True or _p.get("network_profile_applied") is True:
-            _ap = _ack.get("profile") or _p.get("applied_profile") or {}
+        if (_ack.get("applied") is True or _p.get("gateway_profile_applied") is True
+                or _p.get("network_profile_applied") is True or _e.event_type == "response_network_profile_applied"):
+            _ap = (_ack.get("profile") or _p.get("applied_profile") or
+                   (_p.get("profile") if _e.event_type == "response_network_profile_applied" else {}))
             if _e.event_type in {"network_profile_reset", "network_profile_reset_unverified"} and isinstance(_ap, dict):
                 _ap = {"name": "baseline", **_ap}
         else:
@@ -3510,35 +3908,37 @@ async def export_study_workbook(
     for _r in _history_rows:
         _history_sheet.append([_r.get(_f) for _f in _history_headers])
 
-    _participant_net_headers = ["sample_id","session_id","experiment_id","participant_code","assignment_id","trace_id",
-        "request_id","agent_version","operating_system","sample_interval_seconds","default_route_interface",
-        "interface_count","active_interfaces_json","interface_snapshot_json","primary_interface_is_up",
-        "primary_interface_link_speed_reported","primary_interface_mtu","primary_interface_bytes_sent_delta",
-        "primary_interface_bytes_received_delta","primary_interface_measurement_source","wifi_diagnostics_json",
-        "icmp_burst_json","icmp_burst_age_seconds","active_tests_json","active_tests_near_end_json",
-        "sampled_at_utc","received_at_utc","client_monotonic_ms","clock_offset_ms_server_minus_client",
-        "clock_uncertainty_ms","clock_sync_source","adapter_name","interface_type","hardware_interface","link_speed_mbps",
-        "rx_traffic_rate_mbps","tx_traffic_rate_mbps","bytes_received_total","bytes_sent_total","packets_received",
-        "packets_sent","errors_in","errors_out","drops_in","drops_out","wifi_signal_percent","wifi_channel",
-        "wifi_frequency_band","wifi_receive_rate_mbps","wifi_transmit_rate_mbps","configured_profile_name",
-        "configured_latency_ms","configured_jitter_ms","configured_packet_loss_pct","configured_bandwidth_mbps",
-        "configured_word_delay_ms","configured_dynamic_profile","configured_dynamic_stage","gateway_profile_event_type",
-        "gateway_profile_event_at_utc","gateway_profile_applied","gateway_profile_verified","applied_latency_ms",
-        "applied_jitter_ms","applied_packet_loss_pct","applied_bandwidth_mbps","gateway_profile_verification_json",
-        "gateway_ack_json","configured_profile_json","active_network_profile_json","applied_profile_json",
-        "icmp_target_host","icmp_probes_sent","icmp_probes_received","icmp_rtt_mean_ms","icmp_rtt_min_ms",
-        "icmp_rtt_max_ms","icmp_rtt_stddev_ms","icmp_mean_abs_consecutive_rtt_delta_ms","icmp_packet_loss_pct",
-        "tcp_upload_baseline_mbps","tcp_download_baseline_mbps","udp_jitter_baseline_ms",
-        "udp_packet_loss_baseline_pct","udp_throughput_baseline_mbps","tcp_upload_near_end_mbps",
-        "tcp_download_near_end_mbps","udp_jitter_near_end_ms","udp_packet_loss_near_end_pct",
-        "udp_throughput_near_end_mbps","sample_source","physical_lan_iperf3_json",
-        "physical_lan_tcp_upload_mbps","physical_lan_tcp_download_mbps",
-        "physical_lan_udp_upload_jitter_ms","physical_lan_udp_upload_packet_loss_pct",
-        "physical_lan_udp_download_jitter_ms","physical_lan_udp_download_packet_loss_pct","payload_json"]
+    # Shared profile-level comparison builder is also used by the CSV export.
+    comparison_sheet = wb.create_sheet("Profile vs Measured Results")
+    comparison_headers = [
+        "profile_name", "configured_latency_ms", "configured_jitter_ms",
+        "configured_packet_loss_pct", "configured_bandwidth_mbps",
+        "valid_iperf3_test_count", "transition_overlap_test_count",
+        "tcp_upload_sample_count", "tcp_upload_median_receiver_mbps",
+        "tcp_download_sample_count", "tcp_download_median_receiver_mbps",
+        "udp_sample_count", "udp_median_receiver_mbps", "udp_median_jitter_ms",
+        "udp_median_packet_loss_pct", "icmp_rtt_sample_count", "icmp_rtt_median_ms",
+        "icmp_rtt_mean_ms", "icmp_packet_loss_sample_count",
+        "icmp_packet_loss_median_pct", "comparison_interpretation"
+    ]
+    comparison_sheet.append(comparison_headers)
+    comparison_rows = build_profile_comparison_rows(_history_rows, physical_batch_records, participant_sample_rows)
+    for comparison_row in comparison_rows:
+        comparison_sheet.append([comparison_row.get(field) for field in comparison_headers])
+    profile_names = [item.get("profile_name") for item in comparison_rows]
+
+    _participant_net_headers = list(PARTICIPANT_NETWORK_EXPORT_FIELDS)
     _participant_net_sheet = wb.create_sheet("Participant Network Measurements")
     _participant_net_sheet.append(_participant_net_headers)
+    _export_experiments_by_id = {item.id: item for item in
+        (await db.scalars(select(Experiment))).all()}
+    _export_tasks_by_id = {item.id: item for item in (await db.scalars(select(Task))).all()}
+    _export_assignments_by_id = {item.id: item for item in _history_assignments}
     for _s, _pc in participant_sample_rows:
         _sp = _s.payload or {}
+        _sample_experiment = _export_experiments_by_id.get(_s.experiment_id)
+        _sample_assignment = _export_assignments_by_id.get(_s.assignment_id)
+        _sample_task = _export_tasks_by_id.get(_sample_assignment.task_id) if _sample_assignment else None
         _if = _sp.get("interface") or {}
         _nic = _if.get("primary_interface") or {}
         _wifi = _if.get("wifi") or {}
@@ -3566,22 +3966,27 @@ async def export_study_workbook(
         _udp = _tests.get("udp") or {}
         _end = (_sp.get("active_tests_near_end") or {}).get("iperf3") or {}
         _lan_batch = _sp.get("physical_lan_iperf3_samples") or []
-        _lan_latest = (_lan_batch[-1].get("measurement") or {}) if _lan_batch else {}
-        _lan_tests = _lan_latest.get("tests") or {}
-        _lan_tcp_up = _lan_tests.get("tcp_upload") or {}
-        _lan_tcp_down = _lan_tests.get("tcp_download") or {}
-        _lan_udp_up = _lan_tests.get("udp_upload") or {}
-        _lan_udp_down = _lan_tests.get("udp_download") or {}
+        _lan_latest = unwrap_physical_lan_batch(_lan_batch[-1]) if _lan_batch else {}
+        _lan_latest_tests = {row.get("test_name"): row
+            for row in flatten_physical_lan_batch_tests(_lan_latest)}
+        _lan_tcp_up = _lan_latest_tests.get("tcp_upload") or {}
+        _lan_tcp_down = _lan_latest_tests.get("tcp_download") or {}
+        _lan_udp = _lan_latest_tests.get("udp") or {}
+        _lan_profile = _lan_latest.get("profile_application") or {}
+        _lan_batch_ids = {unwrap_physical_lan_batch(item).get("batch_id")
+            for item in _lan_batch if unwrap_physical_lan_batch(item).get("batch_id")}
         _eup = _end.get("tcp_upload") or {}
         _edown = _end.get("tcp_download") or {}
         _eudp = _end.get("udp") or {}
         _clock = _sp.get("clock_sync") or {}
         _vals = {
             "sample_id":_s.id,"session_id":_s.session_id,"experiment_id":_s.experiment_id,
+            "experiment_name":_sample_experiment.name if _sample_experiment else None,
+            "task_code":_sample_task.task_code if _sample_task else None,
             "participant_code":_pc or "UNKNOWN","assignment_id":_s.assignment_id,"trace_id":_s.trace_id,
             "request_id":_s.request_id,"agent_version":_sp.get("agent_version"),
             "operating_system":_sp.get("operating_system"),"sample_interval_seconds":_sp.get("sample_interval_seconds"),
-            "default_route_interface":_if.get("default_route_interface"),"interface_count":_if.get("interface_count"),
+            "interface_count":_if.get("interface_count"),
             "active_interfaces_json":json.dumps(_if.get("active_interfaces") or [],ensure_ascii=False,default=str),
             "interface_snapshot_json":json.dumps(_if,ensure_ascii=False,default=str),
             "primary_interface_is_up":_nic.get("is_up"),"primary_interface_link_speed_reported":_nic.get("link_speed_reported"),
@@ -3604,15 +4009,24 @@ async def export_study_workbook(
             "bytes_received_total":_nic.get("bytes_received_total"),"bytes_sent_total":_nic.get("bytes_sent_total"),
             "packets_received":_nic.get("packets_received"),"packets_sent":_nic.get("packets_sent"),
             "errors_in":_nic.get("errors_in"),"errors_out":_nic.get("errors_out"),"drops_in":_nic.get("drops_in"),
-            "drops_out":_nic.get("drops_out"),"wifi_signal_percent":_wifi.get("signal_percent"),
-            "wifi_channel":_wifi.get("channel"),"wifi_frequency_band":_wifi.get("frequency_band"),
-            "wifi_receive_rate_mbps":_wifi.get("receive_rate_mbps"),"wifi_transmit_rate_mbps":_wifi.get("transmit_rate_mbps"),
+            "drops_out":_nic.get("drops_out"),
             "configured_profile_name":_configured.get("name"),"configured_latency_ms":_configured.get("latency_ms"),
             "configured_jitter_ms":_configured.get("jitter_ms"),"configured_packet_loss_pct":_configured.get("loss_pct"),
             "configured_bandwidth_mbps":_configured.get("bandwidth_mbps"),"configured_word_delay_ms":_configured.get("word_delay_ms"),
             "configured_dynamic_profile":_configured.get("dynamic_profile"),"configured_dynamic_stage":_configured.get("dynamic_stage"),
             "gateway_profile_event_type":_platform.get("gateway_profile_event_type"),
             "gateway_profile_event_at_utc":_platform.get("gateway_profile_event_at"),
+            "previous_configured_profile_json":json.dumps(_sample_state["previous_configured_profile"],ensure_ascii=False,default=str)
+                if _sample_state["previous_configured_profile"] else None,
+            "network_mode":_pe.get("network_mode"),
+            "applied_immediately":_pe.get("applied_immediately"),
+            "will_apply_on_next_response":_pe.get("will_apply_on_next_response"),
+            "dynamic_stage":_pe.get("stage",_configured.get("dynamic_stage")),
+            "elapsed_seconds":_pe.get("elapsed_seconds"),
+            "automatic":_pe.get("automatic"),
+            "word_delay_semantics":_pe.get("word_delay_semantics"),
+            "qdisc_start_snapshot_json":json.dumps(_sample_state["qdisc_start_snapshot"],ensure_ascii=False,default=str)
+                if _sample_state["qdisc_start_snapshot"] else None,
             "gateway_profile_applied":_sample_state["gateway_profile_applied"] if _sample_state["latest_ack_event"] else _pe.get("gateway_profile_applied",_pe.get("network_profile_applied",_ack.get("applied"))),
             "gateway_profile_verified":_sample_state["gateway_profile_verified"] if _sample_state["latest_verification_event"] else _pe.get("gateway_profile_verified",_verify.get("verified")),
             "applied_latency_ms":_applied.get("latency_ms"),"applied_jitter_ms":_applied.get("jitter_ms"),
@@ -3636,12 +4050,23 @@ async def export_study_workbook(
             "udp_throughput_near_end_mbps":_eudp.get("throughput_mbps"),
             "sample_source":_s.source,
             "physical_lan_iperf3_json":json.dumps(_lan_batch,ensure_ascii=False,default=str),
-            "physical_lan_tcp_upload_mbps":_lan_tcp_up.get("throughput_mbps"),
-            "physical_lan_tcp_download_mbps":_lan_tcp_down.get("throughput_mbps"),
-            "physical_lan_udp_upload_jitter_ms":_lan_udp_up.get("jitter_ms"),
-            "physical_lan_udp_upload_packet_loss_pct":_lan_udp_up.get("packet_loss_pct"),
-            "physical_lan_udp_download_jitter_ms":_lan_udp_down.get("jitter_ms"),
-            "physical_lan_udp_download_packet_loss_pct":_lan_udp_down.get("packet_loss_pct"),
+            "physical_lan_batch_observation_count":len(_lan_batch),
+            "physical_lan_unique_batch_count":len(_lan_batch_ids),
+            "physical_lan_latest_batch_id":_lan_latest.get("batch_id"),
+            "physical_lan_latest_phase":_lan_latest.get("phase"),
+            "physical_lan_latest_profile_name":_lan_profile.get("profile_name"),
+            "physical_lan_latest_profile_applied_at_utc":_lan_profile.get("profile_applied_at_utc"),
+            "physical_lan_latest_configured_latency_ms":_lan_profile.get("latency_ms"),
+            "physical_lan_latest_configured_jitter_ms":_lan_profile.get("jitter_ms"),
+            "physical_lan_latest_configured_packet_loss_pct":_lan_profile.get("loss_pct"),
+            "physical_lan_latest_configured_bandwidth_mbps":_lan_profile.get("bandwidth_mbps"),
+            "physical_lan_tcp_upload_receiver_mbps":_lan_tcp_up.get("receiver_throughput_mbps"),
+            "physical_lan_tcp_download_receiver_mbps":_lan_tcp_down.get("receiver_throughput_mbps"),
+            "physical_lan_udp_receiver_mbps":_lan_udp.get("receiver_throughput_mbps"),
+            "physical_lan_udp_jitter_ms":_lan_udp.get("jitter_ms"),
+            "physical_lan_udp_packet_loss_pct":_lan_udp.get("packet_loss_pct"),
+            "physical_lan_udp_packets_sent":_lan_udp.get("packets_sent"),
+            "physical_lan_udp_packets_received":_lan_udp.get("packets_received"),
             "payload_json":json.dumps(_sp,ensure_ascii=False,default=str)}
         _participant_net_sheet.append([_vals.get(_field) for _field in _participant_net_headers])
 
@@ -3661,10 +4086,22 @@ async def export_study_workbook(
         ("Network jitter","UDP jitter / packet loss","ms / %","iperf3 UDP test","Only with reachable dedicated iperf3 server","Do not substitute ICMP RTT variation"),
         ("Network throughput","TCP upload/download throughput","Mbps","iperf3 TCP","Only with reachable dedicated iperf3 server","Achieved throughput to configured test endpoint"),
         ("Interface","link_speed_mbps / MTU / RX/TX counters","Mbps / bytes","Windows NetAdapter","When adapter reports values","Link speed is local negotiated rate, not WAN capacity"),
-        ("Interface","Wi-Fi signal / channel / band / PHY rates","% / channel / Mbps","Windows netsh wlan","When Wi-Fi diagnostics available","SSID, BSSID and MAC are deliberately excluded"),
+        ("Interface","wifi_diagnostics_json","JSON","Windows netsh wlan diagnostics","Retained only as a separate diagnostic payload; not part of direct-Ethernet measurement columns","Wi-Fi-specific scalar columns are excluded from the Ethernet dataset; SSID, BSSID and MAC remain excluded"),
         ("Streaming","client TTFT / inter-event gap / visible completion","ms","Browser performance clock and SSE events","When client telemetry event exists","Inter-event gap is not token delay unless one token per event"),
         ("Streaming","output tokens / response bytes / chunks","count / bytes","Provider usage and application stream","When reported/observed","Provider token usage may be unavailable"),
-        ("Inference","prefill / decode / GPU / batch / queue metrics","varies","Model serving runtime","Only when inference server exposes metrics","Remote hosted APIs may not expose these; keep null with reason"),
+        ("Inference engine","time_to_first_token_ms","ms","vLLM v0.34.0 per-request metrics object","When --enable-per-request-metrics is enabled and the final usage chunk returns metrics","Server-native scheduler-start to first generated token; do not substitute API/browser first-content delay"),
+        ("Inference engine","time_to_first_content_token_ms","ms","Optional per-request metrics field on vLLM versions that expose it","When present in the raw server metrics object","Not assumed for the project's vLLM v0.34.0 deployment; preserved in raw metrics JSON if a later server version emits it"),
+        ("Inference engine","queue_time_ms","ms","vLLM v0.34.0 per-request metrics object","When returned by vLLM","Inference scheduler queue duration; separate from API admission queue"),
+        ("Inference engine","generation_time_ms","ms","vLLM v0.34.0 per-request metrics object","When returned by vLLM","Decode duration from first output token to last output token; excludes vLLM queue and TTFT/prefill"),
+        ("Inference engine","mean_itl_ms / mean_inter_token_delay_ms","ms","vLLM v0.34.0 per-request metrics object","When returned; single-token generations may be null","Native mean inter-token latency; vLLM v0.34.0 response does not expose individual token timestamps"),
+        ("Inference engine","tokens_per_second","tokens/s","vLLM v0.34.0 per-request metrics object","When returned by vLLM","Server-reported generation throughput; includes prefill and decode interval as defined by vLLM"),
+        ("Inference engine","scheduled_to_last_token_ms","ms","Derived from vLLM TTFT + generation_time_ms","When both native durations are available","Derived server-native interval; excludes scheduler queue time"),
+        ("Inference engine","queue_to_last_token_ms","ms","Derived from vLLM queue_time_ms + TTFT + generation_time_ms","When all three native durations are available","Server-side queued-to-last-token duration; excludes API/browser/network delivery"),
+        ("Inference engine","prompt_tokens / completion_tokens / total_tokens","tokens","vLLM final streaming usage chunk","When stream_options.include_usage returns usage","Server-reported token counts; not character or browser chunk counts"),
+        ("Application transport","api_request_recorded_at_utc / api_first_content_received_at_utc / api_provider_request_sent_at_utc / api_stream_completed_at_utc","UTC timestamp","API host clock and provider stream wrapper","When API request and stream events are recorded","API-observed timestamps only; not absolute vLLM engine timestamps"),
+        ("Application transport","provider_sse_content_delta_event_count","events","Provider SSE decoder in API","When content delta events are received","Count of provider SSE content events decoded by the API; not model token count, HTTP packet count, or browser chunk count"),
+        ("Physical LAN iPerf3","TCP upload / TCP reverse-download / UDP throughput, jitter, loss","Mbps / ms / %","HP native Windows iPerf3 client; ASUS native Windows server","When a physical-LAN batch test has a result","One row per deduplicated batch/test; preserve attribution and persistence status"),
+        ("Profile comparison","configured profile values vs measured ICMP RTT / TCP and UDP outcomes","ms / % / Mbps","Network profile history, participant ICMP samples and deduplicated physical LAN iPerf3 batches","When the corresponding profile and measurement samples exist","ICMP RTT is round-trip; configured latency is one-way egress delay. Configured jitter and receiver UDP jitter are different statistics. Configured bandwidth is a cap, not guaranteed throughput."),
         ("Gateway","configured delay/jitter/loss/bandwidth","ms / % / Mbps","Assignment profile","When condition is assigned","Configured values are not measured path outcomes"),
         ("Gateway","qdisc counters/deltas","bytes / packets / count","Linux tc -s qdisc","When gateway snapshot is captured","Keep WAN and IFB counters separate; not per-flow"),
         ("QoE/quality","QoE score / correctness / relevance / usefulness","scale / rubric","Participant questionnaire or rubric","When submitted/scored","Keep subjective rating separate from model/network metrics"),
@@ -3687,6 +4124,22 @@ async def export_study_workbook(
     manifest.append(["participant_network_sample_rows", len(participant_sample_rows)])
     manifest.append(["network_configuration_history_rows", len(_history_rows)])
     manifest.append(["participant_network_measurements_rows", len(participant_sample_rows)])
+    manifest.append(["physical_lan_iperf3_batch_records", len(physical_batch_records)])
+    manifest.append(["physical_lan_iperf3_batch_records_deduplicated", len(physical_batch_records)])
+    manifest.append(["physical_lan_iperf3_batch_records_in_dedicated_table", len(physical_batch_rows)])
+    manifest.append(["physical_lan_iperf3_batches_recovered_from_sample_payloads",
+                     sum(1 for item in physical_batch_records if not item.get("dedicated_db_persisted"))])
+    manifest.append(["physical_lan_iperf3_sample_batch_observations",
+                     sum(int(item.get("sample_observation_count") or 0) for item in physical_batch_records)])
+    manifest.append(["physical_lan_iperf3_batch_deduplication_key", "Global batch_id; original measurement session_id is taken from the nested HP batch payload; retry receipt sessions are retained separately"])
+    manifest.append(["physical_lan_iperf3_batches_with_cross_session_receipts",
+                     sum(1 for item in physical_batch_records if item.get("sample_session_mismatch_observation_count"))])
+    manifest.append(["physical_lan_iperf3_batches_original_session_metadata_unresolved",
+                     sum(1 for item in physical_batch_records if not item.get("original_session_metadata_resolved"))])
+    manifest.append(["profile_vs_measured_results_rows", len(profile_names)])
+    manifest.append(["inference_engine_metrics_rows", len(requests)])
+    manifest.append(["application_transport_metrics_rows", len(requests)])
+    manifest.append(["physical_lan_iperf3_export_semantics", "Physical LAN iPerf3 Batches contains one row per deduplicated batch/test, reconciled from dedicated persistence and raw participant sample payloads. Retries are counted but not duplicated as independent measurements."])
     manifest.append(["network_configuration_semantics", "Assignment rows are configured conditions. Event rows record profile changes, gateway acknowledgements, application/verification outcomes, failures, rollback and qdisc measurements. Configured values do not prove application."])
     manifest.append(["participant_network_measurement_semantics", "Rows are participant-attributed agent samples. HP-to-ASUS physical-LAN iPerf3 results are nested in physical_lan_iperf3_samples and expanded in Participant Network Measurements. An empty sheet means no sample rows matched the export scope; it does not mean measurements were zero."])
     manifest.append(["clock_synchronization", "Browser and Windows-agent clocks are compared with authenticated API UTC four-timestamp exchanges. Monotonic clocks are used for within-machine durations. Half the residual round-trip time is treated as a conservative upper bound on offset error under non-negative network transit times; path asymmetry is not measured, so one-way delay is not directly established."])
@@ -3704,7 +4157,7 @@ async def export_study_workbook(
         "actual_provider": "AI Provider Used", "actual_model": "AI Model Used", "status": "Request Status",
         "participant_prompt": "Participant Prompt", "participant_prompt_chars": "Prompt Length (Characters)",
         "AI_response": "AI Response", "AI_response_chars": "AI Response Length (Characters)",
-        "provider_TTFT_ms": "Provider Time to First Token (ms)", "legacy_TTFT_ms": "Legacy Time to First Token (ms)",
+        "provider_TTFT_ms": "Legacy API-Observed Delay to First Visible Content (ms; not engine TTFT)", "legacy_TTFT_ms": "Legacy Time to First Token (ms)",
         "total_time_to_first_output_ms": "Total Time to First Output (ms)", "queue_time_ms": "API Queue Waiting Time (ms)",
         "client_TTFT_ms": "Client Time to First Token (ms)", "client_network_stream_duration_ms": "Client Stream Duration (ms)",
         "participant_visible_completion_ms": "Participant-Visible Completion Time (ms)",
@@ -3712,8 +4165,8 @@ async def export_study_workbook(
         "client_mean_inter_event_gap_ms": "Average Gap Between Stream Events (ms)",
         "client_stream_event_count": "Number of Stream Events", "E2E_ms": "End-to-End Request Time (ms)",
         "provider_attempt_duration_ms": "Provider Generation Duration (ms)",
-        "visible_stream_duration_ms": "Visible Streaming Duration (ms)", "ITL_mean_ms": "Average Inter-Token Latency (ms)",
-        "TPOT_ms": "Time per Output Token (ms)", "output_tokens": "Output Token Count", "input_tokens": "Input Token Count",
+        "visible_stream_duration_ms": "Visible Streaming Duration (ms)", "ITL_mean_ms": "Legacy API-Observed Mean SSE Content-Event Gap (ms; not engine ITL)",
+        "TPOT_ms": "Estimated TPOT (ms; visible-stream duration divided by provider completion tokens minus one)", "output_tokens": "Output Token Count", "input_tokens": "Input Token Count",
         "provider_completion_tokens_per_second": "Provider Output Speed (Tokens/Second)",
         "legacy_E2E_tokens_per_second": "Legacy End-to-End Output Speed (Tokens/Second)",
         "chunks_per_second": "Chunks per Second", "legacy_E2E_chunks_per_second": "Legacy End-to-End Chunks per Second",
@@ -3770,6 +4223,23 @@ async def export_study_workbook(
     }
 
     _category_rules = {
+        "Profile vs Measured Results": [
+            ("Configured Profile Values", {"profile_name", "configured_latency_ms", "configured_jitter_ms", "configured_packet_loss_pct", "configured_bandwidth_mbps"}),
+            ("Physical iPerf3 Outcomes", {"valid_iperf3_test_count", "transition_overlap_test_count", "tcp_upload_sample_count", "tcp_upload_median_receiver_mbps", "tcp_download_sample_count", "tcp_download_median_receiver_mbps", "udp_sample_count", "udp_median_receiver_mbps", "udp_median_jitter_ms", "udp_median_packet_loss_pct"}),
+            ("ICMP Diagnostics & Interpretation", {"icmp_rtt_sample_count", "icmp_rtt_median_ms", "icmp_rtt_mean_ms", "icmp_packet_loss_sample_count", "icmp_packet_loss_median_pct", "comparison_interpretation"})
+        ],
+        "Inference Engine Metrics": [
+            ("Request, Model & Profile Identity", {"request_id", "trace_id", "participant_code", "provider", "inference_engine", "engine_version", "model_id", "model_revision", "provider_response_id", "network_profile_name", "configured_latency_ms", "configured_jitter_ms", "configured_packet_loss_pct", "configured_bandwidth_mbps"}),
+            ("Server-Native Inference Timings", {"metrics_available", "metrics_source", "metrics_unavailable_reason", "engine_ttft_ms", "engine_queue_time_ms", "engine_generation_time_ms", "engine_mean_itl_ms", "engine_mean_inter_token_delay_ms", "engine_tokens_per_second", "engine_scheduled_to_last_token_ms", "engine_queue_to_last_token_ms"}),
+            ("Server-Native Token Counts", {"prompt_tokens", "completion_tokens", "total_tokens", "per_token_itl_series_available", "per_token_itl_series_unavailable_reason"}),
+            ("Engine Timestamp Availability & Raw Metrics", {"engine_wall_clock_timestamps_available", "engine_wall_clock_timestamp_unavailable_reason", "raw_engine_metrics_json", "metric_semantics_json"})
+        ],
+        "Application Transport Metrics": [
+            ("Request, Provider & Profile Identity", {"request_id", "trace_id", "participant_code", "provider", "model", "request_status", "network_profile_name", "network_profile_applied_at_utc"}),
+            ("API-Observed Timestamps", {"api_request_recorded_at_utc", "api_first_content_received_at_utc", "api_provider_request_sent_at_utc", "api_provider_final_usage_received_at_utc", "api_stream_completed_at_utc"}),
+            ("API Stream & Transport Measurements", {"api_observed_provider_ttft_ms", "api_observed_total_time_to_first_output_ms", "api_admission_queue_ms", "api_provider_attempt_duration_ms", "api_visible_stream_duration_ms", "api_e2e_duration_ms", "api_stream_chunk_count", "provider_sse_content_delta_event_count", "api_response_bytes", "api_response_chars", "api_finish_reason"}),
+            ("Application Transport Provenance", {"application_transport_metrics_json", "provider_stream_diagnostic_json"})
+        ],
         "Requests": [
             ("Request & Participant Identity", {"request_id", "trace_id", "participant_code"}),
             ("AI Provider & Model", {"actual_provider", "actual_model", "status", "finish_reason", "llm_config_json"}),
@@ -3829,11 +4299,11 @@ async def export_study_workbook(
     }
 
     _field_details = {
-        "provider_TTFT_ms": ("Time from the provider-side request start to the first generated output token, as recorded in provider/request events.", "Read from provider telemetry in the request-completed or first-output event; legacy fallback is kept in a separate column.", "Provider/API event telemetry", "ms", "When provider timing telemetry is available.", "Provider-side timing boundary; do not treat as the participant's visible first-token time."),
+        "provider_TTFT_ms": ("Legacy API-observed delay from the API starting the provider HTTP attempt to receiving the first visible content event.", "Read from the API's stream parser; retained for backward compatibility.", "API-observed provider SSE stream", "ms", "When the API receives visible stream content.", "Not vLLM engine TTFT; use the Inference Engine Metrics worksheet for server-native TTFT."),
         "legacy_TTFT_ms": ("Legacy stored time-to-first-token value used when the newer provider TTFT field is unavailable.", "Read from the request record only when the newer provider TTFT value is absent.", "Application database request record", "ms", "Only when the newer provider TTFT value is absent and the legacy value exists.", "Kept separate to make legacy fallback values identifiable."),
         "client_TTFT_ms": ("Time measured in the participant's browser until the first streamed output is received.", "Read from client_metrics attached to the participant_stream_completed event.", "Browser performance clock and SSE stream telemetry", "ms", "When participant browser stream telemetry was uploaded.", "Client-observed timing includes the browser/network path; it is not the provider-only TTFT."),
         "client_mean_inter_event_gap_ms": ("Average time between successive stream events observed by the browser.", "Read from the browser's client_metrics in the stream-completed event.", "Browser performance clock and SSE events", "ms", "When client stream metrics exist.", "An event gap is not guaranteed to be token-level ITL; one event may contain multiple tokens."),
-        "ITL_mean_ms": ("Average inter-token latency value stored for the request.", "Read from the request record's itl_mean_ms field.", "Application request telemetry", "ms", "When the request record contains the metric.", "Interpret according to the instrumentation that populated the request field; do not substitute browser event gaps."),
+        "ITL_mean_ms": ("Legacy average gap between non-empty SSE content events observed by the API.", "Read from the request record's itl_mean_ms field; retained for backward compatibility.", "API stream parser", "ms", "When the request record contains the legacy value.", "Not engine token-level ITL; use engine_mean_itl_ms from the Inference Engine Metrics worksheet."),
         "TPOT_ms": ("Time-per-output-token metric recorded for the completed request.", "Read from the request-completed event, falling back to the stored request value.", "Provider/application request telemetry", "ms/token", "When reported by the provider or stored by the application.", "The exact timing boundary depends on the provider telemetry source."),
         "E2E_ms": ("Total end-to-end duration stored for the request.", "Read from the request record's end-to-end latency field.", "Application request record", "ms", "When request end-to-end latency is recorded.", "Includes a broader request path than provider-only generation time."),
         "queue_time_ms": ("Time spent waiting in the API admission queue before processing.", "Read from the request-completed or queued event, with stored request value as fallback.", "API admission-queue telemetry", "ms", "When queue timing is recorded.", "Queue waiting time is distinct from model generation time."),
@@ -3860,7 +4330,34 @@ async def export_study_workbook(
         "instruction_text": ("Text of the experiment instructions, exported in numbered parts if long.", "Read from the experiment's stored instructions and split into sequential chunks for Excel cell-size limits.", "Experiment configuration database", "Text", "When the experiment has instruction text.", "Multiple rows may represent consecutive parts of one instruction document."),
     }
 
+    _field_details.update({
+        "tcp_upload_median_receiver_mbps": ("Median receiver throughput for valid HP-to-ASUS TCP upload tests.", "Median across valid-attributed TCP upload test records.", "Physical LAN iPerf3 receiver result on ASUS", "Mbps", "When valid TCP upload tests exist for the profile.", "Achieved throughput, not a direct proof of the configured bandwidth cap."),
+        "tcp_download_median_receiver_mbps": ("Median receiver throughput for valid ASUS-to-HP reverse TCP tests.", "Median across valid-attributed TCP reverse/download test records.", "Physical LAN iPerf3 receiver result on HP", "Mbps", "When valid TCP reverse/download tests exist for the profile.", "Reverse direction; do not treat as HP egress to ASUS ingress."),
+        "udp_median_jitter_ms": ("Median receiver-measured UDP packet delay variation.", "Median across valid-attributed UDP tests.", "Physical LAN iPerf3 UDP receiver statistics on ASUS", "ms", "When valid UDP tests return jitter.", "Not identical to configured jitter standard deviation."),
+        "icmp_rtt_median_ms": ("Median participant-to-HP ICMP round-trip time.", "Median of participant ICMP burst mean RTT samples grouped by active profile in platform context.", "ASUS participant agent ICMP measurements", "ms", "When ICMP samples have an active profile association.", "Round-trip metric; not one-way configured egress delay."),
+        "comparison_interpretation": ("Measurement comparability notes for configured and observed values.", "Static interpretation text attached to each profile row.", "Research export", "text", "Always.", "Use the notes before interpreting differences as shaping error."),
+        "provider_sse_content_delta_event_count": ("Count of non-empty provider SSE content delta events decoded by the API.", "Read from the provider stream diagnostic; fallback is the stored request chunk count.", "API SSE parser", "events", "When stream diagnostic or request chunk count exists.", "Not a vLLM model token count, not an HTTP packet count, and not a browser render count."),
+        "api_request_recorded_at_utc": ("UTC timestamp when the API recorded the request start.", "Read from ChatRequest.started_at.", "API host clock", "UTC timestamp", "For each request with a start timestamp.", "Application boundary; not the vLLM engine scheduling timestamp."),
+        "api_first_content_received_at_utc": ("UTC timestamp when the API received its first content event.", "Read from ChatRequest.first_token_at.", "API host clock", "UTC timestamp", "When first content is received.", "Includes provider/network delivery to the API; not server-native TTFT."),
+        "api_provider_request_sent_at_utc": ("UTC timestamp when the API sent the provider request.", "Read from application transport metrics captured around the provider HTTP request.", "API host clock", "UTC timestamp", "When captured by the provider request wrapper.", "API-observed boundary; not vLLM scheduler start."),
+        "api_provider_final_usage_received_at_utc": ("UTC timestamp when the API received the final provider usage/metrics chunk.", "Read from application transport metrics.", "API host clock", "UTC timestamp", "When a final usage chunk is returned.", "API receipt timestamp; not vLLM generation-completed wall-clock timestamp."),
+        "api_stream_completed_at_utc": ("UTC timestamp when the API completed decoding the provider stream.", "Read from application transport metrics or ChatRequest.completed_at.", "API host clock", "UTC timestamp", "When the stream completes.", "Application boundary; not a server-native generation end timestamp."),
+        "engine_ttft_ms": ("Server-native time from vLLM scheduling to first generated token.", "Read from the metrics object attached to the final streaming usage chunk.", "vLLM per-request metrics", "ms", "When vLLM per-request metrics are enabled and returned.", "Primary inference TTFT; excludes API/browser/network delivery time."),
+        "engine_queue_time_ms": ("Time the request waited in the vLLM scheduler queue.", "Read directly from vLLM per-request metrics.", "vLLM per-request metrics", "ms", "When returned by vLLM.", "Distinct from the API admission queue."),
+        "engine_generation_time_ms": ("vLLM decode duration from first generated token to last generated token.", "Read directly from vLLM per-request metrics.", "vLLM per-request metrics", "ms", "When returned by vLLM.", "Excludes scheduler queue and TTFT/prefill."),
+        "engine_mean_itl_ms": ("Mean latency between generated tokens as measured inside vLLM.", "Read directly from vLLM per-request metrics.", "vLLM per-request metrics", "ms", "When returned; may be null for one-token outputs.", "Not an API SSE event gap; individual per-token timestamps are not exposed by this vLLM response field."),
+        "engine_tokens_per_second": ("vLLM-reported generation throughput.", "Read directly from vLLM per-request metrics.", "vLLM per-request metrics", "tokens/s", "When returned by vLLM.", "Use the documented vLLM interval semantics; not browser delivery speed."),
+        "engine_queue_to_last_token_ms": ("vLLM queue time plus TTFT plus generation duration.", "Derived only when all three native durations are present.", "Derived from vLLM per-request metrics", "ms", "When all three input metrics are available.", "Server-side queued-to-last-token duration; excludes API/browser/network delivery."),
+        "engine_scheduled_to_last_token_ms": ("Sum of vLLM TTFT and generation duration.", "Derived only when both vLLM native durations are present.", "Derived from vLLM per-request metrics", "ms", "When both input metrics are available.", "Server-native scheduled-to-last-token duration excluding scheduler queue."),
+        "metrics_received_at_utc_api_observed": ("UTC timestamp when the API decoded the native inference metrics object.", "Captured by the API when it receives the final usage/metrics chunk.", "API host clock", "UTC timestamp", "When the provider sends a metrics object.", "This is an API-observed receipt timestamp, not a vLLM engine wall-clock timestamp."),
+        "provider_stream_delta_event_count": ("Count of non-empty provider SSE content delta events decoded by the API.", "Incremented for each non-empty content delta event.", "API SSE parser", "events", "When streaming output events are received.", "Not token count and not a network packet count."),
+    })
+
     _sheet_capture = {
+        "Inference Engine Metrics": ("One row per request containing only server-native inference metrics, token usage and model/profile provenance. API/browser timings are deliberately excluded.", "vLLM per-request metrics object attached to the final streaming usage chunk"),
+        "Application Transport Metrics": ("One row per request containing API-observed request/stream timestamps, stream event counts and transport/application timing. These values are not vLLM engine timings.", "API request records and request_completed/first_output_received event payloads"),
+        "Profile vs Measured Results": ("One row per configured/attributed profile. Median measured TCP/UDP outcomes and ICMP RTT diagnostics are compared with configured settings; sample counts and non-equivalence cautions are included.", "Network profile history, deduplicated physical LAN iPerf3 batches, and participant ICMP samples"),
+        "Physical LAN iPerf3 Batches": ("One row per deduplicated batch/test; includes TCP upload, TCP reverse-download and UDP results, profile attribution, and recovery/persistence provenance.", "Dedicated PhysicalLanIperf3Batch records reconciled with raw participant sample payloads"),
         "Requests": ("Exported from ChatRequest records joined with request-related Event records; selected timing and client metrics are read from event payloads.", "Application database: request records, provider/API events, and participant browser telemetry"),
         "Event Ledger": ("One row per retained event associated with the selected trace set; payload is preserved as JSON.", "Application Event database table"),
         "Clock Synchronization": ("One row per participant_clock_sync event; columns are expanded from the event payload.", "Authenticated browser/Windows-agent to API four-timestamp clock exchange"),
@@ -3876,12 +4373,47 @@ async def export_study_workbook(
 
     # NETWORK_EXPORT_FIELD_GUIDE_V1
     _field_labels.update({
+        "inference_engine_metrics_json": "Server-Native Inference Engine Metrics (JSON)",
+        "inference_engine_source": "Inference Metrics Source",
+        "inference_engine_unavailable_reason": "Inference Metrics Unavailable Reason",
+        "metrics_unavailable_reason": "Inference Metrics Unavailable Reason",
+        "valid_iperf3_test_count": "Valid Physical iPerf3 Test Count",
+        "transition_overlap_test_count": "Transition-Overlap iPerf3 Test Count",
+        "tcp_upload_median_receiver_mbps": "TCP Upload Median Receiver Throughput (Mbps)",
+        "tcp_download_median_receiver_mbps": "TCP Reverse/Download Median Receiver Throughput (Mbps)",
+        "udp_median_receiver_mbps": "UDP Median Receiver Throughput (Mbps)",
+        "udp_median_jitter_ms": "UDP Median Receiver Jitter (ms)",
+        "udp_median_packet_loss_pct": "UDP Median Receiver Packet Loss (%)",
+        "icmp_rtt_median_ms": "ICMP RTT Median (ms; round-trip)",
+        "icmp_rtt_mean_ms": "ICMP RTT Mean (ms; round-trip)",
+        "comparison_interpretation": "Configured-versus-Measured Interpretation Cautions",
+        "api_observed_provider_ttft_ms": "API-Observed Provider First-Content Delay (ms)",
+        "api_observed_total_time_to_first_output_ms": "API-Observed Total Time to First Output (ms)",
+        "api_admission_queue_ms": "API Admission Queue Duration (ms)",
+        "api_provider_attempt_duration_ms": "API Provider Attempt Duration (ms)",
+        "api_visible_stream_duration_ms": "API Visible Stream Duration (ms)",
+        "api_e2e_duration_ms": "API End-to-End Duration (ms)",
+        "api_stream_chunk_count": "API-Observed Stream Chunk Count",
+        "provider_sse_content_delta_event_count": "Provider SSE Content Delta Event Count (API-decoded)",
+        "api_request_recorded_at_utc": "API Request Recorded At (UTC)",
+        "api_first_content_received_at_utc": "API First Content Received At (UTC)",
+        "api_provider_request_sent_at_utc": "API Provider Request Sent At (UTC)",
+        "api_provider_final_usage_received_at_utc": "API Final Usage Received At (UTC)",
+        "api_stream_completed_at_utc": "API Stream Completed At (UTC)",
+        "engine_ttft_ms": "vLLM Time to First Token (ms)",
+        "engine_queue_time_ms": "vLLM Scheduler Queue Time (ms)",
+        "engine_generation_time_ms": "vLLM Decode / Generation Duration (ms)",
+        "engine_mean_itl_ms": "vLLM Mean Inter-Token Latency (ms)",
+        "engine_mean_inter_token_delay_ms": "vLLM Mean Inter-Token Delay (ms; alias of ITL)",
+        "engine_tokens_per_second": "vLLM Tokens per Second",
+        "engine_scheduled_to_last_token_ms": "vLLM Scheduled-to-Last-Token Duration (ms)",
+        "engine_queue_to_last_token_ms": "vLLM Queue-to-Last-Token Duration (ms)",
+        "provider_stream_delta_event_count": "Provider SSE Content Delta Event Count (not tokens)",
         "network_profile_json": "Configured Network Profile (JSON)",
         "network_profile_changes_json": "Dynamic Network Profile Changes During Request (JSON)",
         "agent_version": "Participant Agent Version",
         "operating_system": "Participant Operating System",
         "sample_interval_seconds": "Network Sample Interval (Seconds)",
-        "default_route_interface": "Default Route Network Interface",
         "interface_count": "Active Network Interface Count",
         "active_interfaces_json": "All Active Network Interfaces (JSON)",
         "interface_snapshot_json": "Complete Interface Snapshot (JSON)",
@@ -3923,7 +4455,6 @@ async def export_study_workbook(
         "will_apply_on_next_response": "Scheduled for Next Response",
         "agent_version": "Participant Agent Version", "operating_system": "Participant Operating System",
         "sample_interval_seconds": "Network Sample Interval (Seconds)",
-        "default_route_interface": "Default Route Network Interface",
         "interface_count": "Active Network Interface Count",
         "active_interfaces_json": "All Active Network Interfaces (JSON)",
         "interface_snapshot_json": "Complete Interface Snapshot (JSON)",
@@ -3950,9 +4481,9 @@ async def export_study_workbook(
         ],
         "Participant Network Measurements": [
             ("Sample & Participant Identity", {"sample_id","session_id","experiment_id","participant_code","assignment_id","trace_id","request_id"}),
-            ("Agent & Interface Diagnostics", {"agent_version","operating_system","sample_interval_seconds","default_route_interface","interface_count","active_interfaces_json","interface_snapshot_json","primary_interface_is_up","primary_interface_link_speed_reported","primary_interface_mtu","primary_interface_bytes_sent_delta","primary_interface_bytes_received_delta","primary_interface_measurement_source"}),
+            ("Agent & Interface Diagnostics", {"agent_version","operating_system","sample_interval_seconds","interface_count","active_interfaces_json","interface_snapshot_json","primary_interface_is_up","primary_interface_link_speed_reported","primary_interface_mtu","primary_interface_bytes_sent_delta","primary_interface_bytes_received_delta","primary_interface_measurement_source"}),
             ("Clock & Sample Timing", {"sampled_at_utc","received_at_utc","client_monotonic_ms","clock_offset_ms_server_minus_client","clock_uncertainty_ms","clock_sync_source"}),
-            ("Wi-Fi Diagnostics", {"wifi_signal_percent","wifi_channel","wifi_frequency_band","wifi_receive_rate_mbps","wifi_transmit_rate_mbps","wifi_diagnostics_json"}),
+            ("Wi-Fi Exclusion Diagnostics", {"wifi_diagnostics_json"}),
             ("Configured Network Profile", {"configured_profile_name","configured_latency_ms","configured_jitter_ms","configured_packet_loss_pct","configured_bandwidth_mbps","configured_word_delay_ms","configured_dynamic_profile","configured_dynamic_stage","configured_profile_json"}),
             ("Gateway Applied & Verified Profile", {"gateway_profile_event_type","gateway_profile_event_at_utc","gateway_profile_applied","gateway_profile_verified","applied_latency_ms","applied_jitter_ms","applied_packet_loss_pct","applied_bandwidth_mbps","gateway_profile_verification_json","gateway_ack_json","active_network_profile_json","applied_profile_json"}),
             ("ICMP Probe Details", {"icmp_target_host","icmp_probes_sent","icmp_probes_received","icmp_rtt_mean_ms","icmp_rtt_min_ms","icmp_rtt_max_ms","icmp_rtt_stddev_ms","icmp_mean_abs_consecutive_rtt_delta_ms","icmp_packet_loss_pct","icmp_burst_json","icmp_burst_age_seconds"}),
@@ -3962,9 +4493,9 @@ async def export_study_workbook(
     })
     _category_rules["Participant Network Measurements"] = [
         ("Sample & Participant Identity", {"sample_id","session_id","experiment_id","participant_code","assignment_id","trace_id","request_id","source"}),
-        ("Agent & Interface Diagnostics", {"agent_version","operating_system","sample_interval_seconds","default_route_interface","interface_count","active_interfaces_json","interface_snapshot_json","primary_interface_is_up","primary_interface_link_speed_reported","primary_interface_mtu","primary_interface_bytes_sent_delta","primary_interface_bytes_received_delta","primary_interface_measurement_source"}),
+        ("Agent & Interface Diagnostics", {"agent_version","operating_system","sample_interval_seconds","interface_count","active_interfaces_json","interface_snapshot_json","primary_interface_is_up","primary_interface_link_speed_reported","primary_interface_mtu","primary_interface_bytes_sent_delta","primary_interface_bytes_received_delta","primary_interface_measurement_source"}),
         ("Clock & Sample Timing", {"sampled_at_utc","received_at_utc","client_monotonic_ms","clock_offset_ms_server_minus_client","clock_uncertainty_ms","clock_sync_source"}),
-        ("Wi-Fi Diagnostics", {"wifi_signal_percent","wifi_channel","wifi_frequency_band","wifi_receive_rate_mbps","wifi_transmit_rate_mbps","wifi_diagnostics_json"}),
+        ("Wi-Fi Exclusion Diagnostics", {"wifi_diagnostics_json"}),
         ("Configured Network Profile", {"configured_profile_name","configured_latency_ms","configured_jitter_ms","configured_packet_loss_pct","configured_bandwidth_mbps","configured_word_delay_ms","configured_dynamic_profile","configured_dynamic_stage","configured_profile_json"}),
         ("Gateway Applied & Verified Profile", {"gateway_profile_event_type","gateway_profile_event_at_utc","gateway_profile_applied","gateway_profile_verified","applied_latency_ms","applied_jitter_ms","applied_packet_loss_pct","applied_bandwidth_mbps","gateway_profile_verification_json","gateway_ack_json","active_network_profile_json","applied_profile_json"}),
         ("ICMP Probe Details", {"icmp_target_host","icmp_probes_sent","icmp_probes_received","icmp_rtt_mean_ms","icmp_rtt_min_ms","icmp_rtt_max_ms","icmp_rtt_stddev_ms","icmp_mean_abs_consecutive_rtt_delta_ms","icmp_packet_loss_pct","icmp_burst_json","icmp_burst_age_seconds"}),
@@ -4114,7 +4645,6 @@ async def export_study_workbook(
         "agent_version": ("Version string reported by the participant network agent.", "Read from the participant agent sample payload.", "Windows participant network agent", "Version string", "When the agent includes its version in a sample.", "Useful for reproducibility and identifying collection-code changes."),
         "operating_system": ("Operating system identifier reported by the participant agent.", "Read from the participant agent sample payload.", "Windows participant network agent", "Text", "When included in a participant sample.", "Describes the collection host environment."),
         "sample_interval_seconds": ("Configured or reported interval between passive participant network samples.", "Read from the participant agent sample payload.", "Windows participant network agent", "Seconds (s)", "When the agent reports its sampling interval.", "This is the intended/reported interval; actual sample timestamps determine observed spacing."),
-        "default_route_interface": ("Network interface selected for the participant machine's default route.", "Read from the participant agent interface diagnostics.", "Windows network interface and route diagnostics", "Interface name", "When route/interface diagnostics are available.", "A machine can have multiple active interfaces; consult active_interfaces_json."),
         "interface_count": ("Number of active network interfaces reported by the agent.", "Read from interface diagnostics.", "Windows participant network agent", "Count", "When interface diagnostics are collected.", "Does not imply all interfaces carried the experiment traffic."),
         "active_interfaces_json": ("List of active network interfaces and their reported attributes.", "Serialized from the participant agent interface inventory.", "Windows participant network agent", "JSON array", "When interface inventory is available.", "Use the primary/default-route interface fields to identify the likely path; route selection can change."),
         "interface_snapshot_json": ("Complete interface diagnostic snapshot, including nested interface counters.", "Serialized from the participant agent interface object.", "Windows participant network agent", "JSON", "When interface diagnostics are collected.", "Preserves nested fields that may not have dedicated flat columns."),
@@ -4130,6 +4660,118 @@ async def export_study_workbook(
         "active_tests_json": ("Session-start active network test results, including available iPerf3 TCP/UDP outcomes.", "Serialized from the participant agent active_tests payload.", "Participant-side iPerf3 tests", "JSON; throughput Mbps, jitter ms, loss % as reported", "When session-start active tests were configured and completed or failed.", "Inspect test status, direction, duration and endpoint; missing tests are not zero."),
         "active_tests_near_end_json": ("Near-end active network test results collected toward the end of the participant session.", "Serialized from the participant agent active_tests_near_end payload.", "Participant-side iPerf3 tests", "JSON; throughput Mbps, jitter ms, loss % as reported", "When near-end tests were configured and completed or failed.", "Compare with session-start tests only when test direction, duration and endpoint match."),
     })
+    # Build an explicit export-quality worksheet from the exact rows about to be exported.
+    # It reports empty columns separately from zero-only columns and never changes source values.
+    _validation_summaries = []
+    for _validation_source_sheet in list(wb.worksheets):
+        _validation_headers = [cell.value for cell in _validation_source_sheet[1]]
+        _validation_rows = list(_validation_source_sheet.iter_rows(min_row=2, values_only=True))
+        _validation_summaries.append({
+            "worksheet": _validation_source_sheet.title,
+            "headers": _validation_headers,
+            "rows": _validation_rows,
+        })
+    _validation_records = build_data_validation_rows(_validation_summaries)
+    _validation_sheet = wb.create_sheet("Data Validation")
+    _validation_headers = ["section", "worksheet", "check", "value", "status", "details"]
+    _validation_sheet.append(_validation_headers)
+    for _validation_record in _validation_records:
+        _validation_sheet.append([_validation_record.get(_field) for _field in _validation_headers])
+
+    # Compare manifest expectations with the actual worksheet rows being emitted.
+    _manifest_values = {}
+    _manifest_sheet = wb["Export Manifest"] if "Export Manifest" in wb.sheetnames else None
+    if _manifest_sheet:
+        _manifest_values = {str(row[0]): row[1] for row in
+            _manifest_sheet.iter_rows(min_row=2, values_only=True) if row and row[0] is not None}
+    _expected_sheet_map = {
+        "request_rows": "Requests",
+        "event_rows": "Event Ledger",
+        "participant_network_sample_rows": "Participant Network Raw",
+        "network_configuration_history_rows": "Network Configuration History",
+        "participant_network_measurements_rows": "Participant Network Measurements",
+        "profile_vs_measured_results_rows": "Profile vs Measured Results",
+        "inference_engine_metrics_rows": "Inference Engine Metrics",
+        "application_transport_metrics_rows": "Application Transport Metrics",
+    }
+    for _manifest_key, _sheet_name in _expected_sheet_map.items():
+        if _manifest_key not in _manifest_values or _sheet_name not in wb.sheetnames:
+            continue
+        _expected_count = int(_manifest_values[_manifest_key] or 0)
+        _actual_count = max(0, wb[_sheet_name].max_row - 1)
+        _validation_sheet.append(["EXPECTED_VS_ACTUAL", _sheet_name, _manifest_key,
+            f"expected={_expected_count}; actual={_actual_count}",
+            "PASS" if _expected_count == _actual_count else "REVIEW",
+            "Compares Export Manifest count with the number of data rows written to this worksheet."])
+    _unique_batch_ids = {str(record.get("batch_id")) for record in physical_batch_records if record.get("batch_id")}
+    _validation_sheet.append(["EXPECTED_VS_ACTUAL", "Physical LAN iPerf3 Batches", "physical_lan_iperf3_batch_records",
+        f"expected={int(_manifest_values.get('physical_lan_iperf3_batch_records') or 0)}; actual_unique_batch_ids={len(_unique_batch_ids)}",
+        "PASS" if int(_manifest_values.get("physical_lan_iperf3_batch_records") or 0) == len(_unique_batch_ids) else "REVIEW",
+        "The worksheet has one row per test; comparison uses unique batch IDs, not test-row count."])
+    _validation_sheet.append(["EXPORT_SCOPE", "Physical LAN iPerf3 Batches", "unique_batch_ids",
+        len(_unique_batch_ids), "INFO",
+        "One batch can produce multiple test rows. Unique IDs are deduplicated while retry/receipt observations remain in provenance fields."])
+    _validation_sheet.append(["EXPORT_SCOPE", "Physical LAN iPerf3 Batches", "retry_observations",
+        sum(max(0, int(record.get("sample_observation_count") or 0) - 1) for record in physical_batch_records),
+        "INFO", "Count of repeated participant-sample observations beyond the first observation per unique batch."])
+    _validation_sheet.append(["EXPORT_SCOPE", "Physical LAN iPerf3 Batches", "recovered_without_dedicated_db_record",
+        sum(1 for record in physical_batch_records if not record.get("dedicated_db_persisted")),
+        "REVIEW", "Batches reconstructed from raw participant payloads because no dedicated batch-table record was found in the exported source rows."])
+    _physical_test_rows = list(physical_lan_sheet.iter_rows(min_row=2, values_only=True))
+    _physical_headers = {str(value): index for index, value in enumerate(physical_lan_headers)}
+    _valid_test_count = sum(1 for row in _physical_test_rows
+        if _physical_headers.get("attribution_status") is not None
+        and _physical_headers["attribution_status"] < len(row)
+        and row[_physical_headers["attribution_status"]] == "valid")
+    _transition_test_count = sum(1 for row in _physical_test_rows
+        if _physical_headers.get("attribution_status") is not None
+        and _physical_headers["attribution_status"] < len(row)
+        and row[_physical_headers["attribution_status"]] == "transition_overlap")
+    _failed_test_count = sum(1 for row in _physical_test_rows
+        if _physical_headers.get("execution_status") is not None
+        and _physical_headers["execution_status"] < len(row)
+        and str(row[_physical_headers["execution_status"]] or "").lower() in {"failed", "error", "timeout"})
+    _validation_sheet.append(["MEASUREMENT_COVERAGE", "Physical LAN iPerf3 Batches", "valid_attribution_tests",
+        _valid_test_count, "INFO", "Tests attributed to a stable applied profile interval."])
+    _validation_sheet.append(["MEASUREMENT_COVERAGE", "Physical LAN iPerf3 Batches", "transition_overlap_tests",
+        _transition_test_count, "REVIEW", "Tests overlapping a profile transition; retained but not treated as stable-profile samples."])
+    _validation_sheet.append(["MEASUREMENT_COVERAGE", "Physical LAN iPerf3 Batches", "failed_tests",
+        _failed_test_count, "REVIEW", "Failed/timeout tests remain in the raw export and are counted here."])
+    _unavailable_test_count = sum(1 for row in _physical_test_rows
+        if _physical_headers.get("available") is not None
+        and _physical_headers["available"] < len(row)
+        and row[_physical_headers["available"]] is False)
+    _validation_sheet.append(["MEASUREMENT_COVERAGE", "Physical LAN iPerf3 Batches", "unavailable_tests",
+        _unavailable_test_count, "REVIEW", "Tests explicitly marked unavailable; inspect execution status and raw result JSON for the failure reason."])
+    _unattributed_test_count = sum(1 for row in _physical_test_rows
+        if _physical_headers.get("attribution_status") is not None
+        and _physical_headers["attribution_status"] < len(row)
+        and row[_physical_headers["attribution_status"]] not in {"valid", "transition_overlap"})
+    _missing_test_timestamps = sum(1 for row in _physical_test_rows
+        if (_physical_headers.get("test_started_at_utc") is not None
+            and (_physical_headers["test_started_at_utc"] >= len(row)
+                 or not row[_physical_headers["test_started_at_utc"]]))
+        or (_physical_headers.get("test_finished_at_utc") is not None
+            and (_physical_headers["test_finished_at_utc"] >= len(row)
+                 or not row[_physical_headers["test_finished_at_utc"]])))
+    _validation_sheet.append(["ATTRIBUTION_QUALITY", "Physical LAN iPerf3 Batches", "unattributed_tests",
+        _unattributed_test_count, "REVIEW", "Tests without a valid or transition-overlap profile attribution status."])
+    _validation_sheet.append(["TIMESTAMP_QUALITY", "Physical LAN iPerf3 Batches", "tests_missing_start_or_finish_timestamp",
+        _missing_test_timestamps, "REVIEW", "Count of test rows missing either a test start or finish timestamp."])
+    for _profile_row in comparison_rows:
+        _validation_sheet.append(["PROFILE_COVERAGE", _profile_row.get("profile_name"),
+            "valid_iperf3_test_count", _profile_row.get("valid_iperf3_test_count"), "INFO",
+            f"TCP upload n={_profile_row.get('tcp_upload_sample_count')}; TCP reverse/download n={_profile_row.get('tcp_download_sample_count')}; UDP n={_profile_row.get('udp_sample_count')}; transition-overlap n={_profile_row.get('transition_overlap_test_count')}."])
+    _validation_sheet.append(["EXPORT_SCOPE", "Inference Engine Metrics", "historical_native_metrics",
+        "not_collected_pre_patch", "INFO",
+        "Historical requests without a server-native metrics object remain unavailable; API/browser timings are never substituted."])
+    _validation_sheet.append(["INTERPRETATION", "Profile vs Measured Results", "measurement_semantics",
+        "configured_vs_measured", "INFO",
+        "Configured delay/jitter/loss/bandwidth are inputs; ICMP RTT, UDP jitter/loss and achieved throughput are distinct observed outcomes."])
+    _validation_sheet.append(["INTERPRETATION", "Inference Engine Metrics", "timing_semantics",
+        "server_native_durations", "INFO",
+        "TTFT, queue, generation and mean ITL are engine-reported durations. Absolute engine wall-clock timestamps and per-token ITL series are unavailable unless the engine exposes them."])
+
     # Capture original headers and document every existing field before changing display labels.
     _guide_rows = []
     for _sheet in list(wb.worksheets):
@@ -4284,7 +4926,7 @@ async def export_study(db: AsyncSession=Depends(get_db), admin: User=Depends(adm
             "occurred_at":e.occurred_at.isoformat() if e.occurred_at else None,
             "request_id":e.request_id,"payload":e.payload or {}} for e in trace_events
             if (e.event_type or "").startswith("network_profile") or (e.event_type or "").startswith("network_qdisc")
-            or e.event_type=="baseline_only_no_gateway"]
+            or e.event_type in {"baseline_only_no_gateway", "response_network_profile_applied"}]
         result.append({"trace":{"id":trace.id,"experiment_id":trace.experiment_id,"task_id":trace.task_id,
             "assignment_id":trace.assignment_id,"participant_id":participant.participant_code if participant else "UNKNOWN",
             "consent_version":participant.consent_version if participant else None,
@@ -4324,6 +4966,15 @@ async def export_study(db: AsyncSession=Depends(get_db), admin: User=Depends(adm
                 "tpot_ms":r.tpot_ms,"queue_time_ms":r.queue_time_ms,"e2e_latency_ms":r.e2e_latency_ms,
                 "output_tokens":r.output_tokens,"chunk_count":r.chunk_count,"response_bytes":r.response_bytes,
                 "response_chars":r.response_chars,"finish_reason":r.finish_reason,
+                "started_at_api_utc":r.started_at.isoformat() if r.started_at else None,
+                "first_content_received_at_api_utc":r.first_token_at.isoformat() if r.first_token_at else None,
+                "completed_at_api_utc":r.completed_at.isoformat() if r.completed_at else None,
+                "inference_engine_metrics":next(((e.payload or {}).get("inference_engine_metrics")
+                    for e in trace_events if e.request_id == r.id and e.event_type == "request_completed"), None),
+                "application_transport_metrics":next(((e.payload or {}).get("application_transport_metrics")
+                    for e in trace_events if e.request_id == r.id and e.event_type == "request_completed"), None),
+                "network_profile":next(((e.payload or {}).get("profile")
+                    for e in trace_events if e.request_id == r.id and e.event_type == "response_network_profile_applied"), None),
                 "qoe_required":r.qoe_required,"qoe_score":r.qoe_score,
                 "qoe_submitted_at":r.qoe_submitted_at.isoformat() if r.qoe_submitted_at else None,
                 "qdisc_measurement":qdisc_by_request.get(r.id)} for r in requests],
@@ -4411,6 +5062,10 @@ async def export_requests(db: AsyncSession=Depends(get_db), admin: User=Depends(
             _profile_event_payload.get("network_profile_applied", _gateway_ack.get("applied")))
         _gateway_verified = _profile_event_payload.get("gateway_profile_verified", _verification.get("verified"))
         _active_profile = _profile_event_payload.get("profile") or _applied_profile or {}
+        if _active_profile:
+            profile = _active_profile
+        if not _applied_profile and _latest_profile_event and _latest_profile_event.event_type == "response_network_profile_applied":
+            _applied_profile = _profile_event_payload.get("profile") or {}
         word=payloads.get("participant_word_arrival_summary",{})
         if not word and trace and r.completed_at:
             candidates=[e for e in word_events_by_trace.get(trace.id,[])

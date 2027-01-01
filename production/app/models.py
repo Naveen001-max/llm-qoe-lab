@@ -253,3 +253,23 @@ class ParticipantNetworkSample(Base):
         Index("ix_participant_network_samples_experiment_time", "experiment_id", "sampled_at"),
         Index("ix_participant_network_samples_participant_time", "participant_id", "sampled_at"),
     )
+
+
+class PhysicalLanIperf3Batch(Base):
+    """Idempotent, session-scoped archive of HP physical-Ethernet iPerf3 batches."""
+    __tablename__ = "physical_lan_iperf3_batches"
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: uid("plb"))
+    session_id: Mapped[str] = mapped_column(ForeignKey("participant_experiment_sessions.id", ondelete="CASCADE"), nullable=False)
+    experiment_id: Mapped[str] = mapped_column(ForeignKey("experiments.id", ondelete="CASCADE"), nullable=False)
+    participant_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    assignment_id: Mapped[str | None] = mapped_column(ForeignKey("assignments.id", ondelete="SET NULL"), nullable=True)
+    batch_id: Mapped[str] = mapped_column(String(80), nullable=False)
+    phase: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    measured_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    __table_args__ = (
+        UniqueConstraint("session_id", "batch_id", name="uq_physical_lan_iperf3_session_batch"),
+        Index("ix_physical_lan_iperf3_experiment_time", "experiment_id", "measured_at"),
+        Index("ix_physical_lan_iperf3_participant_time", "participant_id", "measured_at"),
+    )
