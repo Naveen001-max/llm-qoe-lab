@@ -734,9 +734,13 @@ while ([DateTime]::UtcNow -lt $ExpiresAt) {
     if ($SampleCount -eq 0) { $Sample.active_tests = $StartupTests }
     if ($FinalTestsCompleted -and $null -ne $FinalTests -and -not $FinalTestsUploaded) { $Sample.active_tests_near_end = $FinalTests }
 
-    Write-LanSampleSpool $Sample
-    $LanSampleQueue.Enqueue($Sample)
-    $SampleUploadGenerated++
+    # Once task completion and final iPerf3 are acknowledged, stop generating
+    # new telemetry and drain the existing durable queue before stopping HP.
+    if (-not ($StopOutcome -eq "completed" -and $FinalTestsUploaded -and $FinalIperf3Uploaded)) {
+        Write-LanSampleSpool $Sample
+        $LanSampleQueue.Enqueue($Sample)
+        $SampleUploadGenerated++
+    }
     $SampleToUpload = $LanSampleQueue.Peek()
     $Body = @{ sample = $SampleToUpload } | ConvertTo-Json -Depth 20 -Compress
     try {
@@ -787,13 +791,13 @@ while ([DateTime]::UtcNow -lt $ExpiresAt) {
         }
         if ($ContainsFinalIperf3) { $FinalIperf3Uploaded = $true }
         if ($StopOutcome -eq "completed") {
-            if ($FinalIperf3Uploaded) {
+            if ($FinalIperf3Uploaded -and $LanSampleQueue.Count -eq 0) {
                 $ControllerStopSent = Invoke-ControllerStop "completed"
                 if (-not $ControllerStopSent) {
                     Write-Warning "All assigned tasks are complete, but HP has not confirmed SoftPerfect idle. Its independent deadline supervisor remains armed."
                 }
                 break
-            } elseif ($FinalIperf3RequestAt -and
+            } elseif ($LanSampleQueue.Count -eq 0 -and $FinalIperf3RequestAt -and
                 ([DateTime]::UtcNow - $FinalIperf3RequestAt).TotalSeconds -ge 45) {
                 Write-Warning "Final HP iPerf3 result was not relayed within 45 seconds; stopping the completed session."
                 $ControllerStopSent = Invoke-ControllerStop "completed"
