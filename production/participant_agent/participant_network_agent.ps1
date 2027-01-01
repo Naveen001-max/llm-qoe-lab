@@ -545,7 +545,7 @@ $ControllerStartBody = @{
 } | ConvertTo-Json -Compress
 try {
     $null = Invoke-RestMethod -Uri "$ControllerUrl/experiment/start" `
-        -Method Post -ContentType "application/json" -Body $ControllerStartBody -TimeoutSec 12
+        -Method Post -ContentType "application/json" -Body $ControllerStartBody -TimeoutSec 75
     $ControllerSessionStarted = $true
     Write-Host "HP controller armed for this participant session; deadline is inherited from the backend."
 } catch {

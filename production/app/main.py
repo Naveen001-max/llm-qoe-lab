@@ -202,7 +202,7 @@ async def apply_gateway_profile(profile: dict):
         raise RuntimeError("GATEWAY_TOKEN_NOT_CONFIGURED")
     config={k:profile.get(k,0) for k in ("latency_ms","jitter_ms","loss_pct","bandwidth_mbps")}
     async with httpx.AsyncClient(
-        timeout=15,
+        timeout=75,
         verify=settings.gateway_ca_bundle or True,
     ) as client:
         response=await client.post(

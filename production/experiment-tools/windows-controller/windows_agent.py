@@ -25,8 +25,8 @@ MANAGER = {
     "backend_deadline_epoch": None,
     "outcome": "idle", "stop_reason": None,
     "restart_count": 0, "last_error": None, "stopped_at_epoch": None,
-    "iperf3_initial": "not_started", "iperf3_final": "not_started",
-    "iperf3_profile_batches": [],
+    "iperf3_initial": "not_started", "iperf3_initial_batches": [],
+    "iperf3_final": "not_started", "iperf3_profile_batches": [],
     "completion_detected_before_deadline": False,
     "completion_remaining_seconds": None,
     "completion_detected_epoch": None,
@@ -320,12 +320,25 @@ def apply(name, request_context=None):
                 "session_id": MANAGER.get("session_id"), "request_id": (request_context or {}).get("request_id"),
                 "request_started_at_utc": (request_context or {}).get("request_started_at_utc"),
                 "profile_verification": "softperfect_status_active_rule_count_1"}
-            threading.Thread(target=run_iperf3_batch, args=("profile_applied", profile_context),
-                name="qoe-iperf3-" + name, daemon=True).start()
+            # Complete two full batches while this verified profile remains active.
+            measurement_repetitions = []
+            for repeat_index in range(1, 3):
+                repeat_context = {**profile_context, "measurement_repeat_index": repeat_index,
+                                  "measurement_repeat_total": 2}
+                measurement_repetitions.append(run_iperf3_batch("profile_applied", repeat_context))
+            measurement_complete = (
+                len(measurement_repetitions) == 2
+                and all(bool(item.get("available")) and bool(item.get("relay_accepted"))
+                        for item in measurement_repetitions)
+            )
             return {"applied":True,"profile_name":name,"profile_transition_id":transition["transition_id"],
               "profile_transition_started_at_utc":transition["transition_started_at_utc"],
               "profile_applied_at_utc":applied_at,
-              "iperf3_triggered":True,"iperf3_trigger":"after_softperfect_verified_apply","controller":"softperfect-windows-ndis",
+              "iperf3_triggered":True,"iperf3_execution":"synchronous_stable_profile_window",
+              "iperf3_repeat_count":len(measurement_repetitions),
+              "iperf3_measurement_complete":measurement_complete,
+              "iperf3_repetitions":measurement_repetitions,
+              "iperf3_trigger":"after_softperfect_verified_apply","controller":"softperfect-windows-ndis",
               "operation":op,"adapter":adapter,"destination":DESTINATION,"direction":"outbound",
               "profile_verification":{"verified":True,"verification_source":"consim status --json",
                  "engine_active":True,"rule_count":1},
@@ -372,12 +385,8 @@ def reset(request_context=None, record_transition=False):
 
 
 def udp_target_for_profile(profile_context):
-    """Choose an offered UDP load above the configured cap where possible."""
-    try:
-        cap_mbps = float((profile_context or {}).get("bandwidth_mbps") or 0)
-    except (TypeError, ValueError):
-        cap_mbps = 0.0
-    return max(1.0, min(20.0, cap_mbps * 2.0)) if cap_mbps > 0 else 20.0
+    """Use a fixed offered UDP load below the smallest configured profile cap."""
+    return 0.25
 
 
 def run_iperf3_batch(phase, profile_context=None):
@@ -394,7 +403,7 @@ def run_iperf3_batch(phase, profile_context=None):
         return outcome
     try:
         with MANAGER_LOCK:
-            if not is_profile and MANAGER.get(state_key) not in ("running", "not_started"):
+            if not is_profile and phase != "session_start" and MANAGER.get(state_key) not in ("running", "not_started"):
                 return MANAGER.get(state_key)
         executable = shutil.which("iperf3.exe") or shutil.which("iperf3")
         with MANAGER_LOCK:
@@ -406,20 +415,21 @@ def run_iperf3_batch(phase, profile_context=None):
         # Baseline has no configured cap, so use 20 Mbps as the reference load.
         udp_target_mbps = udp_target_for_profile(profile_context)
         test_specs = [
-            ("tcp_upload", []),
-            ("tcp_download", ["-R"]),
-            ("udp", ["-u", "-b", f"{udp_target_mbps:g}M"]),
+            ("tcp_upload", [], 3),
+            ("tcp_download", ["-R"], 3),
+            ("udp", ["-u", "-b", f"{udp_target_mbps:g}M"], 10),
         ]
-        for name, extra in test_specs:
+        for name, extra, duration_seconds in test_specs:
             if not executable:
                 results[name] = {"available": False, "reason": "iperf3_not_found_on_hp_path",
                                  "execution_status": "not_run"}
                 continue
             test_started = _utc_iso()
             test_started_monotonic_ns = time.monotonic_ns()
-            cmd = [executable, "-c", DESTINATION, "-B", "192.168.50.2", "-p", "5201", "-t", "3", "-J", *extra]
+            cmd = [executable, "-c", DESTINATION, "-B", "192.168.50.2", "-p", "5201",
+                   "-t", str(duration_seconds), "-J", *extra]
             try:
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10,
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=duration_seconds + 12,
                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 raw = (proc.stdout or "").strip()
                 try: parsed = json.loads(raw) if raw else None
@@ -483,6 +493,15 @@ def run_iperf3_batch(phase, profile_context=None):
             if is_profile:
                 MANAGER.setdefault("iperf3_profile_batches", []).append(outcome)
                 MANAGER["iperf3_profile_batches"] = MANAGER["iperf3_profile_batches"][-100:]
+            elif phase == "session_start":
+                batches = MANAGER.setdefault("iperf3_initial_batches", [])
+                batches.append(outcome)
+                MANAGER["iperf3_initial"] = {
+                    "available": all(bool(item.get("available")) for item in batches),
+                    "phase": "session_start",
+                    "repeat_count": len(batches),
+                    "repetitions": list(batches),
+                }
             else:
                 MANAGER[state_key] = outcome
         return outcome
@@ -559,8 +578,8 @@ def start_experiment_session(payload):
             "backend_deadline_epoch": backend_deadline,
             "outcome": "running", "stop_reason": None,
             "restart_count": 0, "last_error": None, "stopped_at_epoch": None,
-            "iperf3_initial": "running", "iperf3_final": "not_started",
-            "iperf3_profile_batches": [],
+            "iperf3_initial": "running", "iperf3_initial_batches": [],
+            "iperf3_final": "not_started", "iperf3_profile_batches": [],
             "completion_detected_before_deadline": False,
             "completion_remaining_seconds": None,
             "completion_detected_epoch": None,
@@ -572,9 +591,16 @@ def start_experiment_session(payload):
         "loss_pct": 0, "bandwidth_mbps": 0, "profile_applied_at_utc": baseline_at,
         "profile_verification": "softperfect_status_engine_idle_baseline",
         "session_id": session_id}
-    threading.Thread(target=run_iperf3_batch, args=("session_start", baseline_context),
-                     name="qoe-iperf3-baseline", daemon=True).start()
-    return {"accepted": True, "already_active": False, "manager": manager_snapshot()}
+    # Complete repeated baseline measurements before allowing a profile change.
+    baseline_outcomes = []
+    for repeat_index in range(1, 3):
+        repeat_context = {**baseline_context, "measurement_repeat_index": repeat_index,
+                          "measurement_repeat_total": 2}
+        baseline_outcomes.append(run_iperf3_batch("session_start", repeat_context))
+    return {"accepted": True, "already_active": False,
+            "baseline_measurements_complete": len(baseline_outcomes) == 2,
+            "baseline_measurement_repetitions": baseline_outcomes,
+            "manager": manager_snapshot()}
 
 
 def stop_experiment_session(payload):
