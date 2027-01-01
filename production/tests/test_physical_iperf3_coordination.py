@@ -64,6 +64,11 @@ class ResearchReadinessRegressionTests(unittest.TestCase):
         self.assertIn("'agent_sample_id'", self.export)
         self.assertIn('"agent_sample_id"', self.admin)
 
+    def test_relay_socket_timeouts_allow_fragmented_http_delivery(self):
+        self.assertIn("urlopen(req, timeout=25)", self.agent)
+        self.assertIn("$stream.ReadTimeout = 15000", self.participant)
+        self.assertIn("$stream.WriteTimeout = 15000", self.participant)
+
     def test_asus_sample_spool_retries_and_acknowledges(self):
         self.assertIn("participant-samples-pending.jsonl", self.participant)
         self.assertIn("participant-samples-acknowledged.jsonl", self.participant)

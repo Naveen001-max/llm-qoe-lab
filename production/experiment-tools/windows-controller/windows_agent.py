@@ -482,7 +482,7 @@ def run_iperf3_batch(phase, profile_context=None):
             req = urllib.request.Request("http://192.168.50.1:5202/iperf3",
                 data=json.dumps(payload, separators=(",", ":")).encode(),
                 headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req, timeout=12) as response:
+            with urllib.request.urlopen(req, timeout=25) as response:
                 outcome["relay_status"] = int(response.status)
                 outcome["relay_accepted"] = int(response.status) == 202
             outcome["available"] = bool(executable) and all(v.get("available", False) for v in results.values()) and outcome["relay_accepted"]

@@ -231,7 +231,7 @@ function Invoke-ControllerFinalize([double]$RemainingSecondsExact, [int]$Assignm
     } | ConvertTo-Json -Compress
     try {
         $null = Invoke-RestMethod -Uri "$ControllerUrl/experiment/finalize" `
-            -Method Post -ContentType "application/json" -Body $payload -TimeoutSec 8
+            -Method Post -ContentType "application/json" -Body $payload -TimeoutSec 15
         return $true
     } catch {
         Write-Warning "Could not request the final HP iPerf3 batch: $($_.Exception.Message)"
@@ -413,8 +413,8 @@ function Send-LanRelayHttpResponse([System.Net.Sockets.NetworkStream]$Stream, [i
 
 function Invoke-LanRelayTcpClient([System.Net.Sockets.TcpClient]$Client) {
     $stream = $Client.GetStream()
-    $stream.ReadTimeout = 2000
-    $stream.WriteTimeout = 2000
+    $stream.ReadTimeout = 15000
+    $stream.WriteTimeout = 15000
     $status = 400
     $reason = "Bad Request"
     $responseBody = '{"accepted":false}'
@@ -616,7 +616,7 @@ while ([DateTime]::UtcNow -lt $ExpiresAt) {
     # The backend is authoritative for early task completion and session invalidation.
     try {
         $SessionControl = Invoke-RestMethod -Uri "$BaseUrl/api/participant/network-agent/session-control" `
-            -Method Get -Headers $Headers -TimeoutSec 10
+            -Method Get -Headers $Headers -TimeoutSec 15
         if ($SessionControl.session_status -ne "active") {
             $StopOutcome = if ([DateTime]::UtcNow -ge $ExpiresAt) { "time_expired" } else { "session_invalidated" }
             break

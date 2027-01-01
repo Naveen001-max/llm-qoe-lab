@@ -15,6 +15,7 @@
 - Uploads retry up to three times; unacknowledged samples remain pending for later attempts.
 - The API uses a unique (session_id, agent_sample_id) constraint, so a timeout after database commit cannot create duplicate sample rows.
 - Physical iPerf3 batches are acknowledged only after backend persistence is confirmed.
+- ASUS relay socket read/write timeouts are raised to 15 seconds and the HP relay sender timeout to 25 seconds to tolerate fragmented or slow HTTP delivery.
 - The agent reports generated, acknowledged, pending and retry-attempt counts, and drains queued samples before completing a session.
 - The workbook includes a Participant Sessions worksheet; active sessions are explicitly marked INCOMPLETE_ACTIVE_SESSION_REVIEW_REQUIRED. Participant CSV/XLSX rows carry session status and finalized flags.
 
