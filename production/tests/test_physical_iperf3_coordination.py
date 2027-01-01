@@ -51,6 +51,11 @@ class ResearchReadinessRegressionTests(unittest.TestCase):
         self.assertIn('"synchronous_stable_profile_window"', source)
         self.assertNotIn('threading.Thread(target=run_iperf3_batch, args=("profile_applied"', source)
 
+    def test_final_batches_share_profile_transition_lock(self):
+        self.assertIn("def run_iperf3_batch_with_profile_lock(phase):", self.agent)
+        self.assertIn('target=run_iperf3_batch_with_profile_lock, args=("early_completion"', self.agent)
+        self.assertIn('target=run_iperf3_batch_with_profile_lock, args=("near_deadline"', self.agent)
+
     def test_sample_upload_is_idempotent_in_database(self):
         self.assertIn('agent_sample_id: Mapped[str | None]', self.models)
         self.assertIn('UniqueConstraint("session_id", "agent_sample_id"', self.models)

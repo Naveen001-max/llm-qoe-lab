@@ -509,6 +509,12 @@ def run_iperf3_batch(phase, profile_context=None):
         IPERF3_LOCK.release()
 
 
+def run_iperf3_batch_with_profile_lock(phase):
+    """Serialize final/early batches with profile apply and verified baseline reset."""
+    with LOCK:
+        return run_iperf3_batch(phase)
+
+
 def _parse_epoch(value):
     if not isinstance(value, str) or not value.strip():
         raise ValueError("A valid UTC timestamp is required")
@@ -696,7 +702,7 @@ def request_final_measurement(payload):
                     return {"accepted": True, "completion_recorded": True,
                             "final_measurement_skipped": True, "manager": manager_snapshot()}
                 MANAGER["iperf3_final"] = "running"
-                threading.Thread(target=run_iperf3_batch, args=("early_completion",),
+                threading.Thread(target=run_iperf3_batch_with_profile_lock, args=("early_completion",),
                                  name="qoe-iperf3-early-final", daemon=True).start()
             return {"accepted": True, "completion_recorded": True,
                     "already_running": current == "running", "manager": manager_snapshot()}
@@ -743,7 +749,7 @@ def session_supervisor():
             deadline = float(MANAGER.get("deadline_monotonic") or 0)
             if time.monotonic() >= deadline - 60 and MANAGER.get("iperf3_final") == "not_started":
                 MANAGER["iperf3_final"] = "running"
-                threading.Thread(target=run_iperf3_batch, args=("near_deadline",),
+                threading.Thread(target=run_iperf3_batch_with_profile_lock, args=("near_deadline",),
                                  name="qoe-iperf3-final", daemon=True).start()
             if time.monotonic() >= deadline:
                 try:
