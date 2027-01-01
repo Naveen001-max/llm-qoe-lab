@@ -326,10 +326,33 @@ if (Test-Path -LiteralPath $LanRelaySpoolPath) {
         try {
             $entry = $spoolLine | ConvertFrom-Json -ErrorAction Stop
             $batchId = [string]$entry.measurement.batch_id
-            if ($batchId -and -not $LanRelayAcked.Contains($batchId)) {
-                $LanRelayQueue.Enqueue($entry)
-            }
+            if ($batchId -and -not $LanRelayAcked.Contains($batchId)) { $LanRelayQueue.Enqueue($entry) }
         } catch { Write-Warning "Ignoring malformed iPerf3 durable-spool line." }
+    }
+}
+
+$LanSampleSpoolPath = Join-Path $LanRelaySpoolRoot "participant-samples-pending.jsonl"
+$LanSampleAckPath = Join-Path $LanRelaySpoolRoot "participant-samples-acknowledged.jsonl"
+$LanSampleAcked = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$LanSampleQueue = [System.Collections.Generic.Queue[object]]::new()
+if (Test-Path -LiteralPath $LanSampleAckPath) {
+    foreach ($ackLine in Get-Content -LiteralPath $LanSampleAckPath -ErrorAction SilentlyContinue) {
+        if ([string]::IsNullOrWhiteSpace($ackLine)) { continue }
+        try {
+            $ack = $ackLine | ConvertFrom-Json -ErrorAction Stop
+            if ($ack.agent_sample_id) { [void]$LanSampleAcked.Add([string]$ack.agent_sample_id) }
+        } catch { Write-Warning "Ignoring malformed sample acknowledgement line." }
+    }
+}
+if (Test-Path -LiteralPath $LanSampleSpoolPath) {
+    foreach ($spoolLine in Get-Content -LiteralPath $LanSampleSpoolPath -ErrorAction SilentlyContinue) {
+        if ([string]::IsNullOrWhiteSpace($spoolLine)) { continue }
+        try {
+            $entry = $spoolLine | ConvertFrom-Json -ErrorAction Stop
+            $sampleId = [string]$entry.sample.agent_sample_id
+            if ($sampleId -and [string]$entry.session_id -eq [string]$PairResult.session_id -and
+                -not $LanSampleAcked.Contains($sampleId)) { $LanSampleQueue.Enqueue($entry.sample) }
+        } catch { Write-Warning "Ignoring malformed participant sample spool line." }
     }
 }
 
@@ -360,6 +383,22 @@ function Write-LanRelayAcknowledgements([string[]]$BatchIds) {
         }
         $stream.Flush($true)
     } finally { $stream.Dispose() }
+}
+
+function Write-LanSampleSpool([object]$Sample) {
+    $entry = [ordered]@{ session_id = [string]$PairResult.session_id; spooled_at_utc = [DateTimeOffset]::UtcNow.ToString("o"); sample = $Sample }
+    $line = ConvertTo-Json -InputObject $entry -Depth 20 -Compress
+    $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($line + [Environment]::NewLine)
+    $stream = [System.IO.File]::Open($LanSampleSpoolPath, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+    try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+}
+function Write-LanSampleAcknowledgement([string]$SampleId) {
+    if ([string]::IsNullOrWhiteSpace($SampleId)) { throw "Backend acknowledgement omitted agent_sample_id." }
+    $line = ConvertTo-Json -InputObject ([ordered]@{ agent_sample_id = $SampleId; acknowledged_at_utc = [DateTimeOffset]::UtcNow.ToString("o") }) -Compress
+    $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($line + [Environment]::NewLine)
+    $stream = [System.IO.File]::Open($LanSampleAckPath, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+    try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+    [void]$LanSampleAcked.Add($SampleId)
 }
 
 function Send-LanRelayHttpResponse([System.Net.Sockets.NetworkStream]$Stream, [int]$StatusCode, [string]$Reason, [string]$Body) {
@@ -560,6 +599,8 @@ Write-Host ("Baseline active tests: " + ($StartupTests | ConvertTo-Json -Depth 8
 Write-Host "Sampling adapter statistics every $IntervalSeconds seconds and running five-packet ICMP bursts every 30 seconds. Press Ctrl+C to stop."
 
 $SampleCount = 0
+$SampleUploadGenerated = 0
+$SampleUploadRetryAttempts = 0
 $LastPingAtMonoMs = [System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency
 $LatestPing = $StartupTests.icmp_burst
 $FinalTests = $null
@@ -677,7 +718,9 @@ while ([DateTime]::UtcNow -lt $ExpiresAt) {
     $now = [DateTimeOffset]::UtcNow
     $nowMonoMs = [System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency
     $Sample = [ordered]@{
-        agent_version = "1.4.0-direct-ethernet-durable-iperf3-spool"
+        agent_sample_id = [guid]::NewGuid().ToString("D")
+        agent_session_id = [string]$PairResult.session_id
+        agent_version = "1.5.0-direct-ethernet-durable-sample-spool"
         operating_system = [System.Environment]::OSVersion.VersionString
         sampled_at = $now.ToString("o")
         client_monotonic_ms = [math]::Round($nowMonoMs, 3)
@@ -691,11 +734,33 @@ while ([DateTime]::UtcNow -lt $ExpiresAt) {
     if ($SampleCount -eq 0) { $Sample.active_tests = $StartupTests }
     if ($FinalTestsCompleted -and $null -ne $FinalTests -and -not $FinalTestsUploaded) { $Sample.active_tests_near_end = $FinalTests }
 
-    $Body = @{ sample = $Sample } | ConvertTo-Json -Depth 10 -Compress
+    Write-LanSampleSpool $Sample
+    $LanSampleQueue.Enqueue($Sample)
+    $SampleUploadGenerated++
+    $SampleToUpload = $LanSampleQueue.Peek()
+    $Body = @{ sample = $SampleToUpload } | ConvertTo-Json -Depth 20 -Compress
     try {
-        $uploadResponse = Invoke-RestMethod -Uri "$BaseUrl/api/participant/network-agent/samples" `
-            -Method Post -ContentType "application/json" -Headers $Headers -Body $Body -TimeoutSec 15
-        $expectedBatchIds = @($LanIperf3Batch | ForEach-Object {
+        $uploadResponse = $null
+        $lastUploadError = $null
+        for ($uploadAttempt = 1; $uploadAttempt -le 3; $uploadAttempt++) {
+            try {
+                $uploadResponse = Invoke-RestMethod -Uri "$BaseUrl/api/participant/network-agent/samples" `
+                    -Method Post -ContentType "application/json" -Headers $Headers -Body $Body -TimeoutSec 20
+                break
+            } catch {
+                $lastUploadError = $_
+                $SampleUploadRetryAttempts++
+                $status = $null
+                try { $status = [int]$_.Exception.Response.StatusCode } catch {}
+                if ($status -in @(401, 403, 410)) { throw }
+                if ($uploadAttempt -lt 3) { Start-Sleep -Seconds $uploadAttempt }
+            }
+        }
+        if ($null -eq $uploadResponse) { throw "Sample upload remained unacknowledged after three attempts: $($lastUploadError.Exception.Message)" }
+        if ($uploadResponse.accepted -ne $true -or [string]$uploadResponse.agent_sample_id -ne [string]$SampleToUpload.agent_sample_id) {
+            throw "Backend did not acknowledge the exact participant sample ID."
+        }
+        $expectedBatchIds = @($SampleToUpload.physical_lan_iperf3_samples | ForEach-Object {
             if ($_.measurement -and $_.measurement.batch_id) { [string]$_.measurement.batch_id }
         } | Where-Object { $_ } | Select-Object -Unique)
         if ($expectedBatchIds.Count -gt 0) {
@@ -706,13 +771,20 @@ while ([DateTime]::UtcNow -lt $ExpiresAt) {
             }
             Write-LanRelayAcknowledgements $expectedBatchIds
         }
-        if ($Sample.Contains("active_tests_near_end")) { $FinalTestsUploaded = $true }
+        Write-LanSampleAcknowledgement ([string]$SampleToUpload.agent_sample_id)
+        $null = $LanSampleQueue.Dequeue()
         $SampleCount++
-        $Primary = $Sample.interface.primary_interface
+        $Primary = $SampleToUpload.interface.primary_interface
         $Name = if ($Primary) { $Primary.name } else { "adapter unknown" }
         $Type = if ($Primary) { $Primary.interface_type } else { "unknown" }
         $Speed = if ($Primary -and $null -ne $Primary.link_speed_mbps) { $Primary.link_speed_mbps } else { "N/A" }
-        Write-Host "Samples $SampleCount | $Name | $Type | link $Speed Mbps | scope direct Ethernet only"
+        Write-Host "Samples acknowledged $SampleCount | pending $($LanSampleQueue.Count) | $Name | $Type | link $Speed Mbps | scope direct Ethernet only"
+        if ($null -ne $SampleToUpload.active_tests_near_end) { $FinalTestsUploaded = $true }
+        $ContainsFinalIperf3 = $false
+        foreach ($entry in @($SampleToUpload.physical_lan_iperf3_samples)) {
+            $measurementPhase = [string]$entry.measurement.measurement.phase
+            if ($measurementPhase -in @("early_completion", "near_deadline")) { $ContainsFinalIperf3 = $true }
+        }
         if ($ContainsFinalIperf3) { $FinalIperf3Uploaded = $true }
         if ($StopOutcome -eq "completed") {
             if ($FinalIperf3Uploaded) {
@@ -736,9 +808,7 @@ while ([DateTime]::UtcNow -lt $ExpiresAt) {
             break
         }
         Write-Warning "Sample upload failed: $($_.Exception.Message)"
-        foreach ($queuedMeasurement in $LanIperf3Batch) {
-            $LanRelayQueue.Enqueue($queuedMeasurement)
-        }
+        # The complete sample and attached iPerf3 batches remain in the durable sample spool/queue.
     }
     if ([DateTime]::UtcNow -ge $ExpiresAt) { break }
     Start-Sleep -Seconds $IntervalSeconds
@@ -759,5 +829,5 @@ while ([DateTime]::UtcNow -lt $ExpiresAt) {
         try { Stop-Process -Id $IperfServerProcess.Id -Force -ErrorAction SilentlyContinue } catch {}
     }
 }
-Write-Host "Agent finished. Samples uploaded: $SampleCount"
+Write-Host "Agent finished. Samples acknowledged: $SampleCount | generated: $SampleUploadGenerated | pending: $($LanSampleQueue.Count) | retry attempts: $SampleUploadRetryAttempts"
 

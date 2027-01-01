@@ -786,7 +786,7 @@ async def export_participant_network_csv(db: AsyncSession = Depends(get_db), adm
         unique_batch_ids = {unwrap_physical_lan_batch(item).get("batch_id")
             for item in physical_batches if unwrap_physical_lan_batch(item).get("batch_id")}
         writer.writerow({
-            "sample_id": sample.id, "session_id": sample.session_id,
+            "sample_id": sample.id, "agent_sample_id": sample.agent_sample_id or (sample.payload or {}).get("agent_sample_id"), "session_id": sample.session_id,
             "participant_code": participant_code,
             "experiment_id": sample.experiment_id, "experiment_name": experiment_name,
             "assignment_id": sample.assignment_id, "task_code": task_code,

@@ -1488,21 +1488,32 @@ async def receive_participant_network_agent_sample(
         "skipped_batch_session_references": skipped_batch_session_references,
         "skipped_batches_remain_in_raw_sample_payload": True,
     }
-    row = ParticipantNetworkSample(
+    agent_sample_id = str(sample_payload.get("agent_sample_id") or "").strip()[:80]
+    if not agent_sample_id:
+        raise HTTPException(422, "agent_sample_id is required for idempotent participant sample upload")
+    sample_payload["agent_sample_id"] = agent_sample_id
+    sample_stmt = pg_insert(ParticipantNetworkSample).values(
         session_id=session.id,
         experiment_id=session.experiment_id,
         participant_id=user.id,
         assignment_id=session.active_assignment_id,
         trace_id=session.active_trace_id,
         request_id=session.active_request_id,
+        agent_sample_id=agent_sample_id,
         source="windows_participant_agent",
         sampled_at=sampled_at,
         received_at=utcnow(),
         payload=sample_payload,
-    )
+    ).on_conflict_do_nothing(index_elements=["session_id", "agent_sample_id"])
+    await db.execute(sample_stmt)
     session.agent_last_seen_at = utcnow()
-    db.add(row)
     await db.commit()
+    row = await db.scalar(select(ParticipantNetworkSample).where(
+        ParticipantNetworkSample.session_id == session.id,
+        ParticipantNetworkSample.agent_sample_id == agent_sample_id,
+    ))
+    if row is None:
+        raise HTTPException(503, "Participant sample persistence could not be confirmed; retry required")
     unique_batch_keys = sorted(set(persisted_batch_keys))
     verified_batch_keys = []
     for batch_session_id, batch_id in unique_batch_keys:
@@ -1521,6 +1532,7 @@ async def receive_participant_network_agent_sample(
     return {
         "accepted": True,
         "sample_id": row.id,
+        "agent_sample_id": agent_sample_id,
         "physical_lan_iperf3_batches_inserted": batch_inserted,
         "physical_lan_iperf3_batches_duplicate": batch_duplicates,
         "physical_lan_iperf3_batches_persisted": persisted_batch_count,
@@ -3980,7 +3992,7 @@ async def export_study_workbook(
         _eudp = _end.get("udp") or {}
         _clock = _sp.get("clock_sync") or {}
         _vals = {
-            "sample_id":_s.id,"session_id":_s.session_id,"experiment_id":_s.experiment_id,
+            "sample_id":_s.id,"agent_sample_id":_s.agent_sample_id or _sp.get("agent_sample_id"),"session_id":_s.session_id,"experiment_id":_s.experiment_id,
             "experiment_name":_sample_experiment.name if _sample_experiment else None,
             "task_code":_sample_task.task_code if _sample_task else None,
             "participant_code":_pc or "UNKNOWN","assignment_id":_s.assignment_id,"trace_id":_s.trace_id,
