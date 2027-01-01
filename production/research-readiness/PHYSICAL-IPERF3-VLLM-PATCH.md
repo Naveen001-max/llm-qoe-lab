@@ -4,7 +4,7 @@
 - HP baseline and profile iPerf3 collection runs synchronously inside verified profile windows.
 - Two independent repetitions are recorded for baseline and every applied profile.
 - Each repetition contains TCP upload, TCP reverse/download and UDP.
-- TCP tests run for 3 seconds; UDP runs for 10 seconds at a fixed 0.25 Mbps offered rate.
+- TCP tests run for 3 seconds; UDP runs for 10 seconds at a fixed 0.25 Mbps offered rate with a recorded 256-byte datagram size.
 - Repeat indices, raw batch IDs and per-test timestamps remain separate observations.
 - The next profile cannot be applied until the current profile's two batches finish.
 - Early-completion and near-deadline batches share the same profile-transition lock, so they cannot overlap a profile apply or reset.

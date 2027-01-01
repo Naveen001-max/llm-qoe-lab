@@ -37,7 +37,7 @@ class ResearchReadinessRegressionTests(unittest.TestCase):
         source = ast.get_source_segment(self.agent, self.function("run_iperf3_batch"))
         self.assertIn('("tcp_upload", [], 3)', source)
         self.assertIn('("tcp_download", ["-R"], 3)', source)
-        self.assertIn('["-u", "-b", f"{udp_target_mbps:g}M"], 10', source)
+        self.assertIn('["-u", "-b", f"{udp_target_mbps:g}M", "-l", "256"], 10', source)
 
     def test_baseline_measurements_are_repeated_synchronously(self):
         source = ast.get_source_segment(self.agent, self.function("start_experiment_session"))

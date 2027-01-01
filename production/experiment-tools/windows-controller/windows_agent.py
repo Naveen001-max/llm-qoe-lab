@@ -417,7 +417,7 @@ def run_iperf3_batch(phase, profile_context=None):
         test_specs = [
             ("tcp_upload", [], 3),
             ("tcp_download", ["-R"], 3),
-            ("udp", ["-u", "-b", f"{udp_target_mbps:g}M"], 10),
+            ("udp", ["-u", "-b", f"{udp_target_mbps:g}M", "-l", "256"], 10),
         ]
         for name, extra, duration_seconds in test_specs:
             if not executable:
@@ -462,6 +462,7 @@ def run_iperf3_batch(phase, profile_context=None):
                    "client": {"bind_ip": "192.168.50.2"}, "server": {"bind_ip": DESTINATION, "port": 5201},
                    "profile_application": profile_context,
                    "udp_target_mbps": udp_target_mbps,
+                   "udp_datagram_size_bytes": 256,
                    "measurement": {"session_id": batch_session_id, "phase": phase, "batch_started_at_utc": batch_started,
                                    "measured_at_utc": batch_started,
                                    "batch_timestamp_semantics": "batch_started_at_utc_only; use each test started_at_utc and finished_at_utc for measurement timing",
@@ -470,6 +471,7 @@ def run_iperf3_batch(phase, profile_context=None):
                                    "physical_interface_mac": EXPECTED_MAC, "tests": results}}
         outcome = {"available": False, "relay_accepted": False, "phase": phase, "batch_id": batch_id,
                    "udp_target_mbps": udp_target_mbps,
+                   "udp_datagram_size_bytes": 256,
                    "profile": profile_context, "batch_started_at_utc": batch_started,
                    "batch_finished_at_utc": batch_finished,
                    "tests": {k: v.get("available", False) for k, v in results.items()},
